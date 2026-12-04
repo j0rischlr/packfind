@@ -1,0 +1,1125 @@
+#!/bin/bash
+# Tests non interactifs d'packfind, avec de faux yay, paru, pacman, fzf et sudo.
+set -euo pipefail
+
+root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+packfind=${root}/packfind
+sandbox=""
+
+fail() {
+  printf 'ÉCHEC: %s\n' "$1" >&2
+  exit 1
+}
+
+cleanup() {
+  if [[ -n "$sandbox" && -d "$sandbox" ]]; then
+    rm -rf -- "$sandbox"
+  fi
+}
+trap cleanup EXIT
+
+assert_contains() {
+  local haystack=$1
+  local needle=$2
+  local desc=$3
+  if ! printf '%s\n' "$haystack" | grep -q -F -- "$needle"; then
+    printf 'sortie :\n%s\n' "$haystack" >&2
+    fail "$desc"
+  fi
+}
+
+assert_not_contains() {
+  local haystack=$1
+  local needle=$2
+  local desc=$3
+  if printf '%s\n' "$haystack" | grep -q -F -- "$needle"; then
+    printf 'sortie :\n%s\n' "$haystack" >&2
+    fail "$desc"
+  fi
+}
+
+count_exact() {
+  local file=$1
+  local needle=$2
+  local n=0
+  if [[ -s "$file" ]]; then
+    n=$(grep -c -F -x -- "$needle" "$file" || true)
+  fi
+  printf '%s\n' "$n"
+}
+
+setup() {
+  if [[ -n "$sandbox" && -d "$sandbox" ]]; then
+    rm -rf -- "$sandbox"
+  fi
+  sandbox=$(mktemp -d)
+  mkdir -p -- "$sandbox/bin" "$sandbox/home" "$sandbox/cache" "$sandbox/logs"
+  export HOME="$sandbox/home"
+  export XDG_CACHE_HOME="$sandbox/cache"
+  export PACKFIND_YAY_LOG="$sandbox/logs/yay"
+  export PACKFIND_PARU_LOG="$sandbox/logs/paru"
+  export PACKFIND_PACMAN_LOG="$sandbox/logs/pacman"
+  export PACKFIND_FZF_LOG="$sandbox/logs/fzf"
+  export PACKFIND_SUDO_LOG="$sandbox/logs/sudo"
+  export PACKFIND_MENU_LOG="$sandbox/logs/menu"
+  unset AUR_HELPER PACKFIND_PICK NO_COLOR PACKFIND_CACHE_TTL PACKFIND_FAKE_HEADER PACKFIND_NO_BANNER PACKFIND_YAY_SLEEP PACKFIND_MENU_PICK
+  : >"$PACKFIND_YAY_LOG"
+  : >"$PACKFIND_PARU_LOG"
+  : >"$PACKFIND_PACMAN_LOG"
+  : >"$PACKFIND_FZF_LOG"
+  : >"$PACKFIND_SUDO_LOG"
+  : >"$PACKFIND_MENU_LOG"
+
+  ln -sfn /bin/bash "$sandbox/bin/bash"
+  local tool path
+  for tool in awk sort mktemp mkdir mv rm sed grep head tail cat date stat readlink basename sleep kill; do
+    path=$(command -v "$tool")
+    [[ -n "$path" ]] || fail "outil système manquant : $tool"
+    ln -sfn "$path" "$sandbox/bin/$tool"
+  done
+
+  cat >"$sandbox/bin/yay" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+printf '%s\n' "$*" >> "${PACKFIND_YAY_LOG:?}"
+case "${1:-}" in
+  -Slqa)
+    if [[ -n "${PACKFIND_YAY_SLEEP:-}" ]]; then
+      sleep "$PACKFIND_YAY_SLEEP"
+    fi
+    printf '%s\n' alpha beta yay firefox firejail 'pas un nom' 'foo;bar'
+    ;;
+  -Sl)
+    if [[ -n "${PACKFIND_YAY_SLEEP:-}" ]]; then
+      sleep "$PACKFIND_YAY_SLEEP"
+    fi
+    printf '%s\n' \
+      'extra bash 5.2.1-1' \
+      'aur yay 12.3.5-1' \
+      'core filesystem 2024.09.1-1' \
+      'aur firejail 1.2-1' \
+      'bogus' \
+      'extra bad$name 1-1'
+    ;;
+  -Siia)
+    cat <<INFO
+Repository      : aur
+Name            : ${2:-}
+Version         : 12.3.5-1
+Description     : Yet another yogurt. Pacman wrapper and AUR helper
+                  written in go.
+URL             : https://github.com/Jguer/yay
+AUR URL         : https://aur.archlinux.org/packages/${2:-}
+Licenses        : GPL-3.0-or-later
+Depends On      : pacman>5  git
+Make Deps       : go
+Optional Deps   : sudo
+                  doas
+Conflicts With  : yay
+Maintainer      : jguer
+Votes           : 2400
+Popularity      : 18.42
+First Submitted : Sat 01 Oct 2016
+Last Modified   : Mon 01 Dec 2025
+Out-of-date     : No
+INFO
+    ;;
+  -Sii)
+    printf 'Repository : extra\nName : %s\nVersion : 1-1\n' "${2:-}"
+    ;;
+  -Gpa)
+    if [[ "${PACKFIND_FAKE_HEADER:-1}" == 0 ]]; then
+      printf '# Maintainer: test\npkgname=%s\n' "${2:-}"
+    else
+      printf ':: téléchargement\nligne2\nligne3\nligne4\npkgname=%s\n' "${2:-}"
+    fi
+    ;;
+  -Gp)
+    printf 'pkgname=%s\n' "${2:-}"
+    ;;
+  -S)
+    printf 'installé-faux %s\n' "$*"
+    ;;
+  *)
+    printf 'yay inattendu : %s\n' "$*" >&2
+    exit 1
+    ;;
+esac
+EOF
+
+  cat >"$sandbox/bin/paru" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+printf '%s\n' "$*" >> "${PACKFIND_PARU_LOG:?}"
+case "${1:-}" in
+  -Slqa)
+    printf '%s\n' alpha paru-pkg
+    ;;
+  -Sl)
+    printf '%s\n' 'extra bash 1-1' 'aur paru-pkg 1-1'
+    ;;
+  -Siia)
+    printf 'Repository : aur-paru\nName : %s\n' "${2:-}"
+    ;;
+  -Sii)
+    printf 'paru Repository : extra\nName : %s\n' "${2:-}"
+    ;;
+  -Gp)
+    printf '# Maintainer: paru\npkgname=%s\n' "${2:-}"
+    ;;
+  -S)
+    printf 'installé-faux %s\n' "$*"
+    ;;
+  *)
+    printf 'paru inattendu : %s\n' "$*" >&2
+    exit 1
+    ;;
+esac
+EOF
+
+  cat >"$sandbox/bin/pacman" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+printf '%s\n' "$*" >> "${PACKFIND_PACMAN_LOG:?}"
+case "${1:-}" in
+  -Qq)
+    printf '%s\n' yay filesystem vim
+    ;;
+  -Qqe)
+    printf '%s\n' yay vim
+    ;;
+  -Qqen)
+    printf '%s\n' vim
+    ;;
+  -Qqem)
+    printf '%s\n' yay
+    ;;
+  -Sl)
+    printf '%s\n' \
+      'extra bash 5.2.1-1' \
+      'core filesystem 2024.09.1-1' \
+      'extra vim 9.1-1' \
+      'extra firejail 1.2-1' \
+      'bogus' \
+      'extra bad$name 1-1'
+    ;;
+  -Si)
+    cat <<INFO
+Dépôt                     : extra
+Nom                       : ${2#*/}
+Version                   : 5.2.37-1
+Description               : The GNU Bourne Again shell
+Architecture              : x86_64
+URL                       : https://www.gnu.org/software/bash/bash.html
+Licences                  : GPL-3.0-or-later
+Groupes                   : Aucun
+Dépend de                 : readline  libreadline.so=8-64  glibc  ncurses
+Dépendances opt.          : bash-completion: for tab completion
+Conflits avec             : Aucun
+Taille du téléchargement  : 1,82 MiB
+Taille installée          : 9,34 MiB
+Paqueteur                 : Someone <x@archlinux.org>
+INFO
+    ;;
+  -S)
+    printf 'installé-faux %s\n' "$*"
+    ;;
+  -Q)
+    case "${2:-}" in
+      --) shift ;;
+    esac
+    case "${2:-}" in
+      yay) printf 'yay 12.3.5-1\n' ;;
+      vim) printf 'vim 9.1-1\n' ;;
+      bash) printf 'bash 5.2.37-1\n' ;;
+      filesystem) printf 'filesystem 2024.09.1-1\n' ;;
+      *) exit 1 ;;
+    esac
+    ;;
+  -Qi)
+    printf 'Nom : %s\n' "${2:-}"
+    ;;
+  -Rns)
+    printf 'retrait %s\n' "$*"
+    ;;
+  *)
+    printf 'pacman inattendu : %s\n' "$*" >&2
+    exit 1
+    ;;
+esac
+EOF
+
+  cat >"$sandbox/bin/sudo" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+printf '%s\n' "$*" >> "${PACKFIND_SUDO_LOG:?}"
+if [[ "${1:-}" == "-v" || "${1:-}" == "-n" ]]; then
+  exit 0
+fi
+exec "$@"
+EOF
+
+  cat >"$sandbox/bin/fzf" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+if [[ "${1:-}" == "--version" ]]; then
+  printf '0.60.0 (test)\n'
+  exit 0
+fi
+if [[ "${1:-}" == "--filter" ]]; then
+  query=${2:-}
+  if [[ -z "$query" ]]; then
+    cat
+    exit 0
+  fi
+  grep -F -- "$query" || true
+  exit 0
+fi
+is_menu=0
+for arg in "$@"; do
+  if [[ "$arg" == "source > " ]]; then
+    is_menu=1
+    break
+  fi
+done
+if ((is_menu)); then
+  {
+    printf '%q ' "$@"
+    printf '\n'
+  } >> "${PACKFIND_FZF_LOG:?}"
+  cat >"${PACKFIND_MENU_LOG:?}"
+  if [[ -n "${PACKFIND_MENU_PICK:-}" ]]; then
+    printf '%s\n' "$PACKFIND_MENU_PICK"
+    exit 0
+  fi
+  exit 1
+fi
+{
+  printf '%q ' "$@"
+  printf '\n'
+} >> "${PACKFIND_FZF_LOG:?}"
+if [[ -n "${PACKFIND_PICK:-}" ]]; then
+  printf '%s\n' "$PACKFIND_PICK"
+  exit 0
+fi
+cat >/dev/null
+exit 1
+EOF
+
+  chmod 755 "$sandbox/bin/yay" "$sandbox/bin/paru" "$sandbox/bin/pacman" "$sandbox/bin/sudo" "$sandbox/bin/fzf"
+}
+
+aur() {
+  env PATH="$sandbox/bin" "$@"
+}
+
+stdout_of() {
+  aur "$@" 2>"$sandbox/stderr"
+}
+
+expect_fail() {
+  local needle=$1
+  shift
+  local err rc
+  set +e
+  err=$(aur "$@" 2>&1 1>/dev/null)
+  rc=$?
+  set -e
+  if ((rc == 0)); then
+    fail "réussite inattendue : $*"
+  fi
+  assert_contains "$err" "$needle" "message attendu pour : $*"
+}
+
+test_help_and_version() {
+  setup
+  local out
+  out=$(stdout_of "$packfind" --version)
+  [[ "$out" == "packfind 1.0.0" ]] || fail "version : $out"
+  out=$(stdout_of "$packfind" --help)
+  assert_contains "$out" "Tab" "l'aide doit décrire Tab"
+  assert_contains "$out" "--review" "l'aide doit décrire --review"
+  assert_contains "$out" "--no-banner" "l'aide doit décrire --no-banner"
+  assert_contains "$out" "--pacman" "l'aide doit décrire --pacman"
+  assert_contains "$out" "--aur" "l'aide doit décrire --aur"
+  assert_contains "$out" "Paquets officiels (pacman)" "l'aide doit décrire le menu"
+  assert_contains "$out" "AUR_HELPER" "l'aide doit décrire AUR_HELPER"
+  assert_contains "$out" "PACKFIND_NO_BANNER" "l'aide doit décrire PACKFIND_NO_BANNER"
+}
+
+test_missing_helper() {
+  setup
+  rm -f -- "$sandbox/bin/yay" "$sandbox/bin/paru"
+  expect_fail "Aucun assistant AUR" "$packfind" --list
+  expect_fail "yay-bin" "$packfind" --dry-run --select foo
+}
+
+test_missing_fzf_and_pacman() {
+  setup
+  rm -f -- "$sandbox/bin/fzf"
+  expect_fail "fzf est introuvable" "$packfind"
+  local out
+  out=$(stdout_of "$packfind" --dry-run --select yay)
+  assert_contains "$out" "aur/yay" "sans fzf, --select doit rester utilisable"
+
+  rm -f -- "$sandbox/bin/pacman"
+  expect_fail "pacman est introuvable" "$packfind" --list
+}
+
+test_bad_options() {
+  setup
+  expect_fail "Option inconnue" "$packfind" --nope
+  expect_fail "incompatibles" "$packfind" --all --remove
+  expect_fail "incompatibles" "$packfind" --remove --all
+  expect_fail "incompatibles" "$packfind" --pacman --aur
+  expect_fail "incompatibles" "$packfind" --aur --pacman
+  expect_fail "incompatibles" "$packfind" --all --pacman
+  expect_fail "incompatibles" "$packfind" --aur --all
+  expect_fail "--select" "$packfind" --list --select foo
+  AUR_HELPER="sort" expect_fail "ni yay ni paru" "$packfind" --list
+  AUR_HELPER=absent-helper expect_fail "introuvable" "$packfind" --list
+  expect_fail "refusé" "$packfind" --dry-run --select 'foo;rm'
+  PACKFIND_CACHE_TTL=abc expect_fail "nombre de secondes" "$packfind" --list
+}
+
+test_cache_and_markers() {
+  setup
+  local out n age_file
+  out=$(stdout_of "$packfind" --list)
+  n=$(count_exact "$PACKFIND_YAY_LOG" "-Slqa")
+  [[ "$n" == 1 ]] || fail "premier appel -Slqa, obtenu $n"
+  assert_contains "$out" $'yay\t' "yay installé doit être marqué"
+  assert_contains "$out" $'\033[32minstallé' "la marque est en couleur"
+  [[ $(printf '%s\n' "$out" | awk -F '\t' '$1 == "alpha" { print }') == "alpha" ]] || fail "alpha ne doit pas être marqué"
+  assert_not_contains "$out" "pas un nom" "les lignes invalides sont écartées"
+  assert_not_contains "$out" "foo;bar" "les noms dangereux sont écartés"
+
+  out=$(stdout_of "$packfind" --list)
+  n=$(count_exact "$PACKFIND_YAY_LOG" "-Slqa")
+  [[ "$n" == 1 ]] || fail "le cache doit éviter un second -Slqa, obtenu $n"
+
+  age_file=$XDG_CACHE_HOME/packfind/list-aur-yay.txt
+  touch -d '3 days ago' "$age_file"
+  out=$(stdout_of "$packfind" --list)
+  n=$(count_exact "$PACKFIND_YAY_LOG" "-Slqa")
+  [[ "$n" == 2 ]] || fail "un cache périmé doit être rechargé, obtenu $n"
+
+  out=$(PACKFIND_CACHE_TTL=0 stdout_of "$packfind" --list)
+  n=$(count_exact "$PACKFIND_YAY_LOG" "-Slqa")
+  [[ "$n" == 3 ]] || fail "TTL 0 doit recharger, obtenu $n"
+
+  out=$(stdout_of "$packfind" --refresh --list)
+  n=$(count_exact "$PACKFIND_YAY_LOG" "-Slqa")
+  [[ "$n" == 4 ]] || fail "--refresh doit recharger, obtenu $n"
+
+  out=$(NO_COLOR=1 stdout_of "$packfind" --list)
+  assert_contains "$out" $'yay\tinstallé' "NO_COLOR garde le mot installé"
+  assert_not_contains "$out" $'\033[32m' "NO_COLOR retire la couleur"
+}
+
+test_filter_and_all_mode() {
+  setup
+  local out
+  out=$(stdout_of "$packfind" --list fire)
+  assert_contains "$out" "firefox" "le filtre garde firefox"
+  assert_contains "$out" "firejail" "le filtre garde firejail"
+  assert_not_contains "$out" "alpha" "le filtre écarte alpha"
+
+  out=$(stdout_of "$packfind" --all --list)
+  assert_contains "$out" "extra/bash" "le mode --all montre le dépôt"
+  assert_contains "$out" "aur/yay" "le mode --all montre l'AUR"
+  assert_contains "$out" "core/filesystem" "le mode --all montre core"
+  assert_contains "$out" $'core/filesystem\t' "filesystem installé est marqué"
+  assert_not_contains "$out" "bad\$name" "un nom invalide est écarté"
+  local n
+  n=$(count_exact "$PACKFIND_YAY_LOG" "-Sl")
+  [[ "$n" == 1 ]] || fail "--all doit appeler -Sl, obtenu $n"
+}
+
+test_preview_and_pkgbuild() {
+  setup
+  local out
+  out=$(stdout_of "$packfind" --preview yay)
+  assert_contains "$out" "Nom         : yay" "l'aperçu AUR montre le nom"
+  assert_contains "$out" "Version     : 12.3.5-1" "l'aperçu AUR montre la version"
+  assert_contains "$out" "2400 votes · popularité 18.42" "l'aperçu AUR montre votes et popularité"
+  assert_contains "$out" "Mainteneur  : jguer" "l'aperçu AUR montre le mainteneur"
+  assert_contains "$out" "Mise à jour : Mon 01 Dec 2025" "l'aperçu AUR montre la date"
+  assert_contains "$out" "Installé    : oui (12.3.5-1)" "l'aperçu AUR montre l'état installé"
+  assert_contains "$out" "Dépendances : 2 (+2 optionnelles) · compilation : 1" "les dépendances sont résumées"
+  assert_contains "$out" "written in go." "la description sur deux lignes est recollée"
+  assert_not_contains "$out" "Licenses" "les licences sont retirées"
+  assert_not_contains "$out" "Conflicts" "les conflits sont retirés"
+  assert_not_contains "$out" "Périmé" "un paquet à jour n'est pas marqué périmé"
+  [[ $(printf '%s\n' "$out" | wc -l) -le 12 ]] || fail "la fiche condensée doit rester courte"
+  out=$(PACKFIND_PREVIEW_FULL=1 stdout_of "$packfind" --preview yay)
+  assert_contains "$out" "Licenses" "PACKFIND_PREVIEW_FULL garde la fiche brute"
+  [[ $(count_exact "$PACKFIND_YAY_LOG" "-Siia yay") == 2 ]] || fail "aperçu : -Siia yay"
+
+  out=$(stdout_of "$packfind" --preview aur/yay)
+  [[ $(count_exact "$PACKFIND_YAY_LOG" "-Siia yay") == 3 ]] || fail "aur/yay doit appeler -Siia sans le préfixe"
+
+  out=$(stdout_of "$packfind" --preview extra/bash)
+  assert_contains "$out" "Nom         : extra/bash" "l'aperçu dépôt garde dépôt/nom"
+  [[ $(count_exact "$PACKFIND_YAY_LOG" "-Sii extra/bash") == 1 ]] || fail "aperçu dépôt : -Sii"
+
+  out=$(stdout_of "$packfind" --remove --preview vim)
+  assert_contains "$out" "Nom         : vim" "l'aperçu retrait utilise pacman -Qi"
+  [[ $(count_exact "$PACKFIND_PACMAN_LOG" "-Qi vim") == 1 ]] || fail "pacman -Qi vim"
+  [[ $(count_exact "$PACKFIND_YAY_LOG" "-Siia vim") == 0 ]] || fail "le retrait ne doit pas interroger l'AUR"
+
+  out=$(stdout_of "$packfind" --pkgbuild yay)
+  [[ "$out" == "pkgname=yay" ]] || fail "l'en-tête yay -Gpa doit être retiré, obtenu : $out"
+  [[ $(count_exact "$PACKFIND_YAY_LOG" "-Gpa yay") == 1 ]] || fail "pkgbuild yay : -Gpa"
+
+  out=$(PACKFIND_FAKE_HEADER=0 stdout_of "$packfind" --pkgbuild yay)
+  assert_contains "$out" "# Maintainer: test" "un PKGBUILD propre est conservé"
+  assert_contains "$out" "pkgname=yay" "le PKGBUILD propre garde pkgname"
+
+  out=$(AUR_HELPER=paru stdout_of "$packfind" --pkgbuild paru-pkg)
+  assert_contains "$out" "pkgname=paru-pkg" "paru -Gp imprime le PKGBUILD"
+  [[ $(count_exact "$PACKFIND_PARU_LOG" "-Gp paru-pkg") == 1 ]] || fail "paru doit recevoir -Gp"
+  [[ $(count_exact "$PACKFIND_YAY_LOG" "-Gpa paru-pkg") == 0 ]] || fail "paru ne doit pas appeler yay"
+}
+
+test_dry_run_and_fzf_args() {
+  setup
+  local out args
+  PACKFIND_PICK=$'firefox\t\033[32minstallé\033[0m'
+  export PACKFIND_PICK
+  out=$(stdout_of "$packfind" --dry-run)
+  [[ "$out" == "yay -S --noconfirm aur/firefox" ]] || fail "dry-run install : $out"
+  args=$(cat "$PACKFIND_FZF_LOG")
+  assert_contains "$args" "--multi" "fzf reçoit --multi"
+  assert_contains "$args" "--preview" "fzf reçoit un aperçu"
+  assert_contains "$args" "alt-b:change-preview\\(" "alt-b ouvre le PKGBUILD"
+  assert_contains "$args" "ctrl-r:reload:" "ctrl-r rafraîchit"
+  assert_contains "$args" "pointer:#9ece6a" "l'installation est en vert (Tokyo Night)"
+  assert_contains "$args" "--height=100%" "le sélecteur prend le terminal"
+  unset PACKFIND_PICK
+
+  PACKFIND_PICK=$'alpha\nfirefox'
+  export PACKFIND_PICK
+  out=$(stdout_of "$packfind" --dry-run firefox)
+  assert_contains "$out" "aur/alpha" "sélection multiple : alpha"
+  assert_contains "$out" "aur/firefox" "sélection multiple : firefox"
+  args=$(cat "$PACKFIND_FZF_LOG")
+  assert_contains "$args" "--query" "la requête initiale est transmise à fzf"
+  assert_contains "$args" "firefox" "le texte de la requête est transmis à fzf"
+  unset PACKFIND_PICK
+
+  out=$(stdout_of "$packfind" --all --dry-run --select 'extra/bash, aur/yay')
+  [[ "$out" == "yay -S --noconfirm extra/bash aur/yay" ]] || fail "dry-run --all : $out"
+
+  out=$(stdout_of "$packfind" --review --dry-run --select yay)
+  [[ "$out" == "yay -S aur/yay" ]] || fail "dry-run --review : $out"
+
+  out=$(stdout_of "$packfind" --remove --dry-run --select 'vim, filesystem')
+  [[ "$out" == "sudo pacman -Rns --noconfirm vim filesystem" ]] || fail "dry-run retrait : $out"
+
+  out=$(stdout_of "$packfind" --remove --review --dry-run --select vim)
+  [[ "$out" == "sudo pacman -Rns vim" ]] || fail "retrait --review : $out"
+
+  : >"$PACKFIND_FZF_LOG"
+  PACKFIND_PICK=vim
+  export PACKFIND_PICK
+  out=$(stdout_of "$packfind" --remove --dry-run)
+  args=$(cat "$PACKFIND_FZF_LOG")
+  assert_contains "$args" "pointer:#f7768e" "le retrait est en rouge"
+  assert_contains "$args" "--remove" "l'aperçu retrait passe par pacman"
+  assert_contains "$args" "--preview" "l'aperçu retrait a une commande d'aperçu"
+  assert_not_contains "$args" "alt-b:change-preview\\(" "le retrait n'ouvre pas de PKGBUILD"
+  unset PACKFIND_PICK
+}
+
+test_cancel_and_execute() {
+  setup
+  local out n
+  out=$(stdout_of "$packfind")
+  [[ -z "$out" ]] || fail "annulation : stdout devrait être vide, obtenu $out"
+  n=$(count_exact "$PACKFIND_YAY_LOG" "-S --noconfirm aur/beta")
+  [[ "$n" == 0 ]] || fail "annulation : aucune installation"
+
+  PACKFIND_PICK=beta
+  export PACKFIND_PICK
+  out=$(stdout_of "$packfind")
+  unset PACKFIND_PICK
+  n=$(count_exact "$PACKFIND_YAY_LOG" "-S --noconfirm aur/beta")
+  [[ "$n" == 1 ]] || fail "l'installation doit appeler yay -S, obtenu $n"
+  n=$(count_exact "$PACKFIND_SUDO_LOG" "-v")
+  [[ "$n" == 1 ]] || fail "sudo -v doit être demandé, obtenu $n"
+  assert_contains "$(cat "$sandbox/stderr")" "aur/beta" "la commande lancée est affichée"
+
+  PACKFIND_PICK=vim
+  export PACKFIND_PICK
+  out=$(stdout_of "$packfind" --remove)
+  unset PACKFIND_PICK
+  assert_contains "$(cat "$PACKFIND_SUDO_LOG")" "pacman -Rns --noconfirm vim" "sudo pacman -Rns"
+  assert_contains "$(cat "$PACKFIND_PACMAN_LOG")" "-Rns --noconfirm vim" "pacman a reçu -Rns"
+}
+
+test_prefer_yay_then_paru() {
+  setup
+  local out
+  out=$(stdout_of "$packfind" --dry-run --select foo)
+  [[ "$out" == "yay -S --noconfirm aur/foo" ]] || fail "yay est préféré : $out"
+  out=$(AUR_HELPER=paru stdout_of "$packfind" --dry-run --select foo)
+  [[ "$out" == "paru -S --noconfirm aur/foo" ]] || fail "AUR_HELPER=paru : $out"
+  out=$(AUR_HELPER="$sandbox/bin/paru" stdout_of "$packfind" --preview paru-pkg)
+  assert_contains "$out" "Source      : aur-paru" "un chemin AUR_HELPER=paru fonctionne"
+}
+
+test_remove_list() {
+  setup
+  local out
+  out=$(stdout_of "$packfind" --remove --list)
+  [[ "$out" == $'vim\nyay' ]] || fail "liste de retrait : $out"
+}
+
+test_install_script() {
+  local prefix out
+  prefix=$(mktemp -d)
+  out=$(PREFIX="$prefix" "${root}/install.sh")
+  [[ -x "$prefix/bin/packfind" ]] || fail "install.sh ne rend pas le script exécutable"
+  grep -q 'VERSION="1.0.0"' "$prefix/bin/packfind" || fail "install.sh a copié un autre fichier"
+  assert_contains "$out" "$prefix/bin/packfind" "install.sh annonce le chemin"
+  rm -rf -- "$prefix"
+}
+
+test_banner_skipped_without_tty() {
+  setup
+  local out err
+  local banner_mark='chercher · installer'
+  local banner_wide='████████'
+  local spin_mark='Chargement de la liste des paquets'
+
+  out=$(stdout_of "$packfind" --dry-run --select yay)
+  err=$(cat "$sandbox/stderr")
+  [[ "$out" == "yay -S --noconfirm aur/yay" ]] || fail "stdout --select altéré : $out"
+  assert_not_contains "$out" "$banner_mark" "le bandeau ne doit pas aller sur stdout (--select)"
+  assert_not_contains "$err" "$banner_mark" "pas de bandeau hors TTY (--select)"
+  assert_not_contains "$out" "$banner_wide" "le grand bandeau ne doit pas aller sur stdout (--select)"
+  assert_not_contains "$err" "$banner_wide" "pas de grand bandeau hors TTY (--select)"
+  assert_not_contains "$out" "$spin_mark" "l'animation ne doit pas aller sur stdout (--select)"
+  assert_not_contains "$err" "$spin_mark" "pas d'animation hors TTY (--select)"
+  assert_not_contains "$err" $'\033[?25l' "pas de masquage du curseur hors TTY (--select)"
+
+  out=$(stdout_of "$packfind" --list)
+  err=$(cat "$sandbox/stderr")
+  assert_contains "$out" "alpha" "la liste reste sur stdout"
+  assert_not_contains "$out" "$banner_mark" "le bandeau ne doit pas aller sur stdout (--list)"
+  assert_not_contains "$err" "$banner_mark" "pas de bandeau hors TTY (--list)"
+  assert_not_contains "$out" "$banner_wide" "le grand bandeau ne doit pas aller sur stdout (--list)"
+  assert_not_contains "$err" "$banner_wide" "pas de grand bandeau hors TTY (--list)"
+  assert_not_contains "$out" "$spin_mark" "l'animation ne doit pas aller sur stdout (--list)"
+  assert_not_contains "$err" "$spin_mark" "pas d'animation hors TTY (--list)"
+
+  out=$(stdout_of "$packfind" --no-banner --dry-run --select yay)
+  err=$(cat "$sandbox/stderr")
+  [[ "$out" == "yay -S --noconfirm aur/yay" ]] || fail "--no-banner a changé --select : $out"
+  assert_not_contains "$err" "$banner_mark" "--no-banner doit rester silencieux hors TTY"
+  assert_not_contains "$err" "$banner_wide" "--no-banner sans grand bandeau hors TTY"
+  assert_not_contains "$err" "$spin_mark" "--no-banner sans animation hors TTY"
+
+  out=$(PACKFIND_NO_BANNER=1 stdout_of "$packfind" --dry-run --select yay)
+  err=$(cat "$sandbox/stderr")
+  [[ "$out" == "yay -S --noconfirm aur/yay" ]] || fail "PACKFIND_NO_BANNER a changé --select : $out"
+  assert_not_contains "$err" "$banner_mark" "PACKFIND_NO_BANNER doit rester silencieux hors TTY"
+  assert_not_contains "$err" "$banner_wide" "PACKFIND_NO_BANNER sans grand bandeau hors TTY"
+}
+
+test_banner_spinner_pty() {
+  if ! command -v python3 >/dev/null 2>&1; then
+    printf 'python3 absent, test du bandeau en PTY ignoré\n'
+    return 0
+  fi
+  setup
+  export PACKFIND_YAY_SLEEP=0.55
+  export PACKFIND_PICK=beta
+  local script=$sandbox/pty_banner.py
+  local captured=$sandbox/pty_banner.out
+  cat >"$script" <<'PY'
+import os, pty, select, sys, time
+
+packfind = os.environ["PACKFIND_BIN"]
+env = os.environ.copy()
+env["PATH"] = os.environ["PACKFIND_PATH"]
+env["TERM"] = "xterm-256color"
+cols = int(os.environ.get("PTY_COLS", "100"))
+env["COLUMNS"] = str(cols)
+env.pop("NO_COLOR", None)
+env.pop("COLORTERM", None)
+env.pop("PACKFIND_NO_BANNER", None)
+env.pop("AURFIND_NO_BANNER", None)
+if os.environ.get("PTY_COLORTERM"):
+    env["COLORTERM"] = os.environ["PTY_COLORTERM"]
+if os.environ.get("PTY_NO_COLOR"):
+    env["NO_COLOR"] = "1"
+if os.environ.get("PTY_ALIAS"):
+    env["AURFIND_NO_BANNER"] = "1"
+env["PACKFIND_CACHE_TTL"] = "0"
+
+pid, fd = pty.fork()
+if pid == 0:
+    os.execve(packfind, [packfind, "--aur", "--dry-run"], env)
+try:
+    import fcntl, struct, termios
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, cols, 0, 0))
+except Exception:
+    pass
+
+data = bytearray()
+deadline = time.time() + 8
+while time.time() < deadline:
+    r, _, _ = select.select([fd], [], [], 0.1)
+    if r:
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        data.extend(chunk)
+    else:
+        try:
+            os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            break
+
+for _ in range(10):
+    r, _, _ = select.select([fd], [], [], 0.05)
+    if not r:
+        break
+    try:
+        chunk = os.read(fd, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    data.extend(chunk)
+
+try:
+    os.waitpid(pid, 0)
+except ChildProcessError:
+    pass
+sys.stdout.buffer.write(data)
+PY
+  local cfg cols colorterm nocolor alias
+  # configuration : colonnes, COLORTERM, NO_COLOR, alias AURFIND_NO_BANNER
+  for cfg in "100|truecolor||" "100|||" "60|||" "100||1|" "100|truecolor||1"; do
+    IFS='|' read -r cols colorterm nocolor alias <<<"$cfg"
+    PTY_COLS=$cols PTY_COLORTERM=$colorterm PTY_NO_COLOR=$nocolor PTY_ALIAS=$alias \
+      PACKFIND_BIN=$packfind PACKFIND_PATH="$sandbox/bin:$PATH" \
+      python3 "$script" >"$captured" || fail "le test PTY du bandeau a échoué ($cfg)"
+    if [[ -n "$alias" ]]; then
+      if grep -q 'chercher · installer' "$captured" || grep -q '████' "$captured"; then
+        cat -v "$captured" >&2
+        fail "l'alias AURFIND_NO_BANNER doit supprimer le bandeau"
+      fi
+      grep -q 'yay -S --noconfirm aur/beta' "$captured" || fail "dry-run absent avec l'alias ($cfg)"
+      continue
+    fi
+    if ! grep -q 'chercher · installer · retirer' "$captured"; then
+      printf 'sortie PTY (%s) :\n' "$cfg" >&2
+      cat -v "$captured" >&2
+      fail "la ligne d'état centrée doit apparaître dans un PTY ($cfg)"
+    fi
+    if ((cols >= 76)); then
+      grep -q '████████' "$captured" || fail "le grand bandeau pixel doit apparaître ($cfg)"
+      grep -q '▀▀' "$captured" || fail "les gouttes violettes (▀▀) doivent apparaître ($cfg)"
+      # Centré : marge gauche de (100-76)/2 = 12 espaces avant le premier bloc.
+      grep -q -P '^ {12}(\x1b\[[0-9;]*m)*█' "$captured" || fail "le bandeau doit être centré ($cfg)"
+    else
+      grep -q '▀' "$captured" || fail "le bandeau moyen en demi-blocs doit apparaître ($cfg)"
+      if grep -q '████████' "$captured"; then fail "pas de grand bandeau sur 60 colonnes"; fi
+    fi
+    if [[ "$colorterm" == "truecolor" ]]; then
+      grep -q -F $'\033[38;2;197;201;245m' "$captured" || fail "dégradé truecolor : lavande en haut"
+      grep -q -F $'\033[38;2;122;162;247m' "$captured" || fail "dégradé truecolor : indigo en bas"
+      grep -q -F $'\033[38;2;187;154;247m' "$captured" || fail "gouttes violettes truecolor"
+      grep -q -F $'\033[38;2;125;207;255m' "$captured" || fail "texte bleu clair truecolor"
+    elif [[ -z "$nocolor" ]]; then
+      grep -q -F $'\033[38;5;' "$captured" || fail "repli 256 couleurs attendu ($cfg)"
+      if grep -q -F $'\033[38;2;' "$captured"; then fail "pas de truecolor sans COLORTERM ($cfg)"; fi
+    else
+      if grep -q -F $'\033[38;' "$captured" || grep -q -F $'\033[48;' "$captured"; then
+        cat -v "$captured" >&2
+        fail "NO_COLOR : bandeau sans couleur"
+      fi
+    fi
+    if ! grep -q 'Chargement de la liste des paquets' "$captured"; then
+      printf 'sortie PTY :\n' >&2
+      cat -v "$captured" >&2
+      fail "l'animation doit apparaître pendant le téléchargement ($cfg)"
+    fi
+    grep -q -F $'\033[K' "$captured" || fail "l'animation doit être effacée (CSI K)"
+    grep -q -F $'\033[?25h' "$captured" || fail "le curseur doit être restauré après l'animation"
+    grep -q 'yay -S --noconfirm aur/beta' "$captured" || fail "la commande dry-run doit encore s'afficher ($cfg)"
+  done
+  unset PACKFIND_YAY_SLEEP PACKFIND_PICK
+}
+
+test_spinner_ctrl_c_pty() {
+  if ! command -v python3 >/dev/null 2>&1; then
+    printf 'python3 absent, test Ctrl-C en PTY ignoré\n'
+    return 0
+  fi
+  setup
+  export PACKFIND_YAY_SLEEP=2
+  local script=$sandbox/pty_intr.py
+  local captured=$sandbox/pty_intr.out
+  local statusf=$sandbox/pty_intr.status
+  cat >"$script" <<'PY'
+import errno, os, pty, select, signal, sys, time
+
+packfind = os.environ["PACKFIND_BIN"]
+env = os.environ.copy()
+env["PATH"] = os.environ["PACKFIND_PATH"]
+env["TERM"] = "xterm-256color"
+env.pop("NO_COLOR", None)
+env.pop("PACKFIND_NO_BANNER", None)
+env["PACKFIND_CACHE_TTL"] = "0"
+
+pid, fd = pty.fork()
+if pid == 0:
+    os.execve(packfind, [packfind, "--aur"], env)
+
+data = bytearray()
+deadline = time.time() + 6
+killed = False
+status = None
+while time.time() < deadline:
+    r, _, _ = select.select([fd], [], [], 0.05)
+    if r:
+        try:
+            chunk = os.read(fd, 8192)
+        except OSError as exc:
+            if exc.errno == errno.EIO:
+                break
+            raise
+        if not chunk:
+            break
+        data.extend(chunk)
+        if (not killed) and b"Chargement de la liste" in data:
+            time.sleep(0.15)
+            os.kill(pid, signal.SIGINT)
+            killed = True
+        continue
+    try:
+        wpid, st = os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        break
+    if wpid:
+        status = st
+        break
+
+if status is None:
+    try:
+        wpid, status = os.waitpid(pid, 0)
+    except ChildProcessError:
+        status = 0
+
+# Vider le PTY après la sortie, où se trouve souvent la restauration du curseur.
+end = time.time() + 0.5
+while time.time() < end:
+    r, _, _ = select.select([fd], [], [], 0.05)
+    if not r:
+        break
+    try:
+        chunk = os.read(fd, 8192)
+    except OSError:
+        break
+    if not chunk:
+        break
+    data.extend(chunk)
+
+sys.stdout.buffer.write(data)
+code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else 255
+with open(os.environ["PACKFIND_STATUS"], "w") as fh:
+    fh.write(str(code))
+PY
+  PACKFIND_BIN=$packfind PACKFIND_PATH="$sandbox/bin:$PATH" PACKFIND_STATUS=$statusf \
+    python3 "$script" >"$captured" || fail "le test PTY Ctrl-C a échoué"
+  if ! grep -q 'Chargement de la liste des paquets' "$captured"; then
+    printf 'sortie PTY :\n' >&2
+    cat -v "$captured" >&2
+    fail "Ctrl-C : l'animation doit être visible avant l'interruption"
+  fi
+  if ! grep -q -F $'\033[?25h' "$captured"; then
+    printf 'sortie PTY :\n' >&2
+    cat -v "$captured" >&2
+    fail "Ctrl-C doit restaurer le curseur"
+  fi
+  [[ -f "$statusf" ]] || fail "Ctrl-C : pas de code de sortie"
+  code=$(cat "$statusf")
+  [[ "$code" == 130 ]] || fail "Ctrl-C doit quitter avec le code 130 (obtenu $code)"
+  unset PACKFIND_YAY_SLEEP
+}
+
+test_pacman_and_aur_flags() {
+  setup
+  local out err n args
+
+  out=$(stdout_of "$packfind" --pacman --list)
+  assert_contains "$out" "extra/bash" "--pacman liste extra/bash"
+  assert_contains "$out" "core/filesystem" "--pacman liste core/filesystem"
+  assert_contains "$out" $'core/filesystem\t' "filesystem installé est marqué en mode pacman"
+  assert_contains "$out" $'extra/vim\t' "vim installé est marqué en mode pacman"
+  assert_not_contains "$out" "aur/yay" "--pacman ne doit pas lister l'AUR"
+  assert_not_contains "$out" "bad\$name" "un nom invalide est écarté en mode pacman"
+  n=$(count_exact "$PACKFIND_PACMAN_LOG" "-Sl")
+  [[ "$n" == 1 ]] || fail "--pacman doit appeler pacman -Sl, obtenu $n"
+  n=$(count_exact "$PACKFIND_YAY_LOG" "-Slqa")
+  [[ "$n" == 0 ]] || fail "--pacman ne doit pas appeler yay -Slqa, obtenu $n"
+
+  out=$(stdout_of "$packfind" --pacman --list)
+  n=$(count_exact "$PACKFIND_PACMAN_LOG" "-Sl")
+  [[ "$n" == 1 ]] || fail "le cache pacman doit éviter un second -Sl, obtenu $n"
+
+  out=$(stdout_of "$packfind" --aur --list)
+  assert_contains "$out" "alpha" "--aur liste les paquets AUR"
+  assert_contains "$out" $'yay\t' "yay installé est marqué en mode AUR"
+  assert_not_contains "$out" "extra/bash" "--aur ne doit pas lister les dépôts officiels"
+  n=$(count_exact "$PACKFIND_YAY_LOG" "-Slqa")
+  [[ "$n" == 1 ]] || fail "--aur doit appeler yay -Slqa, obtenu $n"
+  n=$(count_exact "$PACKFIND_PACMAN_LOG" "-Sl")
+  [[ "$n" == 1 ]] || fail "--aur ne doit pas rappeler pacman -Sl, obtenu $n"
+  [[ -f "$XDG_CACHE_HOME/packfind/list-pacman.txt" ]] || fail "le cache pacman doit exister"
+  [[ -f "$XDG_CACHE_HOME/packfind/list-aur-yay.txt" ]] || fail "le cache AUR doit exister"
+
+  out=$(stdout_of "$packfind" --pacman --preview extra/bash)
+  assert_contains "$out" "Nom         : bash" "l'aperçu pacman montre le nom"
+  assert_contains "$out" "Source      : extra" "l'aperçu pacman montre le dépôt"
+  assert_contains "$out" "Installé    : oui (5.2.37-1)" "l'aperçu pacman montre l'état installé"
+  assert_contains "$out" "Dépendances : 4 (+1 optionnelles)" "l'aperçu pacman résume les dépendances"
+  assert_not_contains "$out" "Paqueteur" "le paqueteur est retiré"
+  assert_not_contains "$out" "Taille" "les tailles sont retirées"
+  n=$(count_exact "$PACKFIND_PACMAN_LOG" "-Si extra/bash")
+  [[ "$n" == 1 ]] || fail "aperçu --pacman : pacman -Si, obtenu $n"
+  n=$(count_exact "$PACKFIND_YAY_LOG" "-Sii extra/bash")
+  [[ "$n" == 0 ]] || fail "l'aperçu --pacman ne doit pas passer par yay"
+
+  out=$(stdout_of "$packfind" --pacman --dry-run --select extra/bash)
+  [[ "$out" == "sudo pacman -S --noconfirm extra/bash" ]] || fail "dry-run --pacman : $out"
+  n=$(count_exact "$PACKFIND_YAY_LOG" "-S")
+  [[ "$n" == 0 ]] || fail "--pacman --select ne doit pas appeler yay -S"
+
+  out=$(stdout_of "$packfind" --pacman --review --dry-run --select bash)
+  [[ "$out" == "sudo pacman -S bash" ]] || fail "dry-run --pacman --review : $out"
+
+  out=$(stdout_of "$packfind" --aur --dry-run --select yay)
+  [[ "$out" == "yay -S --noconfirm aur/yay" ]] || fail "dry-run --aur : $out"
+
+  out=$(stdout_of "$packfind" --remove --pacman --list)
+  [[ "$out" == "vim" ]] || fail "retrait --pacman : $out"
+  out=$(stdout_of "$packfind" --remove --aur --list)
+  [[ "$out" == "yay" ]] || fail "retrait --aur : $out"
+  out=$(stdout_of "$packfind" --remove --list)
+  [[ "$out" == $'vim\nyay' ]] || fail "retrait sans source garde tous les paquets explicites : $out"
+
+  out=$(stdout_of "$packfind" --remove --pacman --dry-run --select vim)
+  [[ "$out" == "sudo pacman -Rns --noconfirm vim" ]] || fail "dry-run retrait --pacman : $out"
+
+  rm -f -- "$sandbox/bin/yay" "$sandbox/bin/paru"
+  out=$(stdout_of "$packfind" --pacman --list)
+  assert_contains "$out" "extra/bash" "--pacman fonctionne sans yay ni paru"
+
+  : >"$PACKFIND_FZF_LOG"
+  PACKFIND_PICK=extra/bash
+  export PACKFIND_PICK
+  out=$(stdout_of "$packfind" --pacman --dry-run)
+  [[ "$out" == "sudo pacman -S --noconfirm extra/bash" ]] || fail "sélecteur --pacman : $out"
+  args=$(cat "$PACKFIND_FZF_LOG")
+  assert_contains "$args" "--preview" "le sélecteur pacman a un aperçu"
+  assert_contains "$args" "--pacman" "l'aperçu pacman passe --pacman"
+  assert_contains "$args" "pointer:#9ece6a" "l'installation pacman est en vert"
+  assert_not_contains "$args" "alt-b:change-preview\\(" "pas de PKGBUILD en mode pacman"
+  unset PACKFIND_PICK
+}
+
+test_source_menu_pty() {
+  if ! command -v python3 >/dev/null 2>&1; then
+    printf 'python3 absent, test du menu en PTY ignoré\n'
+    return 0
+  fi
+  setup
+  export PACKFIND_MENU_PICK="Paquets officiels (pacman)"
+  export PACKFIND_PICK=extra/bash
+  local script=$sandbox/pty_menu.py
+  local captured=$sandbox/pty_menu.out
+  cat >"$script" <<'PY'
+import os, pty, select, sys, time
+
+packfind = os.environ["PACKFIND_BIN"]
+env = os.environ.copy()
+env["PATH"] = os.environ["PACKFIND_PATH"]
+env["TERM"] = "xterm-256color"
+env.pop("NO_COLOR", None)
+env.pop("PACKFIND_NO_BANNER", None)
+
+pid, fd = pty.fork()
+if pid == 0:
+    os.execve(packfind, [packfind, "--dry-run", "bash"], env)
+
+data = bytearray()
+deadline = time.time() + 8
+while time.time() < deadline:
+    r, _, _ = select.select([fd], [], [], 0.1)
+    if r:
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        data.extend(chunk)
+    else:
+        try:
+            wpid, _st = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            break
+        else:
+            if wpid:
+                break
+
+for _ in range(10):
+    r, _, _ = select.select([fd], [], [], 0.05)
+    if not r:
+        break
+    try:
+        chunk = os.read(fd, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    data.extend(chunk)
+
+try:
+    os.waitpid(pid, 0)
+except ChildProcessError:
+    pass
+sys.stdout.buffer.write(data)
+PY
+  PACKFIND_BIN=$packfind PACKFIND_PATH="$sandbox/bin:$PATH" \
+    python3 "$script" >"$captured" || fail "le test PTY du menu a échoué"
+  if ! grep -q 'Paquets officiels (pacman)' "$PACKFIND_MENU_LOG"; then
+    printf 'menu :\n' >&2
+    cat -v "$PACKFIND_MENU_LOG" >&2
+    printf 'sortie PTY :\n' >&2
+    cat -v "$captured" >&2
+    fail "le menu doit proposer Paquets officiels (pacman)"
+  fi
+  if ! grep -q 'AUR (yay/paru)' "$PACKFIND_MENU_LOG"; then
+    printf 'menu :\n' >&2
+    cat -v "$PACKFIND_MENU_LOG" >&2
+    fail "le menu doit proposer AUR (yay/paru)"
+  fi
+  if grep -q 'introuvable' "$PACKFIND_MENU_LOG"; then
+    fail "yay est présent, le menu ne doit pas dire que l'assistant manque"
+  fi
+  if ! grep -q 'sudo pacman -S --noconfirm extra/bash' "$captured"; then
+    printf 'sortie PTY :\n' >&2
+    cat -v "$captured" >&2
+    fail "après le menu pacman, la requête bash doit installer extra/bash"
+  fi
+  n=$(count_exact "$PACKFIND_YAY_LOG" "-Slqa")
+  [[ "$n" == 0 ]] || fail "le choix pacman du menu ne doit pas appeler yay, obtenu $n"
+  n=$(count_exact "$PACKFIND_PACMAN_LOG" "-Sl")
+  [[ "$n" == 1 ]] || fail "le choix pacman du menu doit appeler pacman -Sl, obtenu $n"
+  unset PACKFIND_MENU_PICK PACKFIND_PICK
+}
+
+test_condense_french_yay() {
+  local out
+  out=$(bash -c 'source "$1"; condense_info "oui (13.1.0-1)"' _ "$packfind" <<'INFO'
+Dépôt                         : aur
+Nom                           : yay
+Version                       : 13.1.0-1
+Description                   : Yet another yogurt. Pacman wrapper and AUR helper written in go.
+URL                           : https://github.com/Jguer/yay
+Licences                      : GPL-3.0-or-later
+Groupes                       : --
+Dépend de                     : pacman>6.1  git
+Dépendances opt.              : sudo  doas
+Dépendances créat.            : go>=1.26
+Dépendances vérif.            : --
+Est en conflit avec           : --
+Modifié le                    : Wed 28 Oct 2026 03:15:22 PM CET
+Mainteneur                    : jguer
+Popularité                    : 9.332993
+Votes                         : 2651
+Obsolète                      : No
+INFO
+)
+  assert_contains "$out" "Source      : aur" "yay en français : dépôt"
+  assert_contains "$out" "AUR         : 2651 votes · popularité 9.332993" "yay en français : votes"
+  assert_contains "$out" "Mise à jour : Wed 28 Oct 2026 03:15:22 PM CET" "yay en français : Modifié le"
+  assert_contains "$out" "Dépendances : 2 (+2 optionnelles) · compilation : 1" "yay en français : dépendances"
+  assert_not_contains "$out" "Périmé" "Obsolète : No n'est pas périmé"
+  assert_not_contains "$out" "Licences" "yay en français : licences retirées"
+}
+
+test_pty() {
+  if ! command -v expect >/dev/null 2>&1; then
+    printf 'expect absent, test du terminal ignoré\n'
+    return 0
+  fi
+  if [[ ! -x /usr/bin/fzf ]]; then
+    printf 'fzf système absent, test du terminal ignoré\n'
+    return 0
+  fi
+  setup
+  ln -sfn /usr/bin/fzf "$sandbox/bin/fzf"
+  local exp=$sandbox/ui.exp
+  cat >"$exp" <<EOF
+set timeout 8
+log_user 0
+set stty_init "rows 40 cols 120"
+spawn -noecho env PATH=$sandbox/bin HOME=$HOME XDG_CACHE_HOME=$XDG_CACHE_HOME TERM=xterm-256color $packfind --aur --dry-run beta
+expect {
+  -re {[1-9][0-9]*/[1-9]} {}
+  timeout { puts stderr "fzf n'a pas affiché de résultat"; exit 2 }
+}
+after 200
+send "\\r"
+set matched 0
+expect {
+  -re {yay -S --noconfirm aur/beta} { set matched 1; exp_continue }
+  eof {}
+  timeout {
+    if {!\$matched} {
+      puts stderr "la commande d'installation n'a pas été affichée"
+      exit 3
+    }
+  }
+}
+if {!\$matched} {
+  puts stderr "la commande d'installation n'a pas été affichée"
+  exit 3
+}
+exit 0
+EOF
+  expect "$exp" || fail "le sélecteur fzf réel n'a pas installé beta en dry-run"
+}
+
+test_help_and_version
+test_missing_helper
+test_missing_fzf_and_pacman
+test_bad_options
+test_cache_and_markers
+test_filter_and_all_mode
+test_preview_and_pkgbuild
+test_dry_run_and_fzf_args
+test_cancel_and_execute
+test_prefer_yay_then_paru
+test_remove_list
+test_install_script
+test_banner_skipped_without_tty
+test_banner_spinner_pty
+test_spinner_ctrl_c_pty
+test_pacman_and_aur_flags
+test_source_menu_pty
+test_condense_french_yay
+test_pty
+
+printf 'tests packfind : ok\n'

@@ -1,0 +1,1400 @@
+#!/usr/bin/env bash
+# packfind — sélecteur fzf pour chercher, installer et retirer des paquets
+# des dépôts officiels (pacman) ou de l'AUR (yay/paru).
+#
+# Le sélecteur reprend le geste d'Omarchy (basecamp/omarchy) :
+#   omarchy-pkg-aur-install, omarchy-pkg-install, omarchy-pkg-remove.
+# Liste complète, aperçu condensé à droite, Tab pour la sélection multiple,
+# Entrée pour agir. Habillage Tokyo Night, bandeau pixel dégradé.
+#
+# SPDX-License-Identifier: MIT
+
+set -euo pipefail
+
+# Anciennes variables AURFIND_* acceptées comme alias de PACKFIND_*.
+for _pf_var in NO_BANNER CACHE_TTL PREVIEW_FULL; do
+  _pf_old="AURFIND_${_pf_var}"
+  _pf_new="PACKFIND_${_pf_var}"
+  if [[ -z "${!_pf_new:-}" && -n "${!_pf_old:-}" ]]; then
+    export "${_pf_new}=${!_pf_old}"
+  fi
+done
+unset _pf_var _pf_old _pf_new
+
+VERSION="1.0.0"
+readonly VERSION
+
+MODE="aur"
+SOURCE=""
+SOURCE_EXPLICIT=0
+REFRESH=0
+DRY_RUN=0
+REVIEW=0
+ACTION="ui"
+QUERY=""
+SPEC=""
+SELECT=""
+
+HELPER_BIN=""
+HELPER_NAME=""
+LIST_FILE=""
+CACHE_AGE=0
+VIEW_FILE=""
+VIEW_COUNT=0
+
+TARGETS=()
+ACTION_ARGV=()
+TEMP_FILES=()
+SUDO_KEEPALIVE_PID=""
+NO_BANNER=0
+USE_CHROME=0
+SPINNER_PID=""
+SPINNER_ACTIVE=0
+
+CACHE_TTL="${PACKFIND_CACHE_TTL:-43200}"
+# Aperçu étroit à droite ; en bas (30 %) sous 100 colonnes. Dans fzf, le seuil
+# <N se compare à la largeur du volet d'aperçu (38 % de 100 = 38, 65 % = 65).
+readonly PREVIEW_WINDOW='right:38%:wrap,<40(down:30%:wrap)'
+# Le PKGBUILD a besoin de place : plein volet le temps de le lire.
+readonly PKGBUILD_WINDOW='right:65%:wrap,<65(down:65%:wrap)'
+readonly TOKEN_RE='^[A-Za-z0-9_@+][A-Za-z0-9_@.+-]*(/[A-Za-z0-9_@+][A-Za-z0-9_@.+-]*)?$'
+
+CLEANED=0
+cleanup() {
+  local f
+  ((CLEANED)) && return 0
+  CLEANED=1
+  # Ignorer INT/TERM pendant le nettoyage pour toujours restaurer le curseur.
+  trap '' INT TERM
+  stop_spinner
+  if [[ -n "$SUDO_KEEPALIVE_PID" ]]; then
+    kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true
+    wait "$SUDO_KEEPALIVE_PID" 2>/dev/null || true
+    SUDO_KEEPALIVE_PID=""
+  fi
+  for f in "${TEMP_FILES[@]}"; do
+    rm -f -- "$f"
+  done
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
+chrome_enabled() {
+  [[ "$NO_BANNER" -eq 0 ]] || return 1
+  [[ -z "${PACKFIND_NO_BANNER:-}" ]] || return 1
+  [[ "${USE_CHROME:-0}" -eq 1 ]] || return 1
+  [[ -t 1 && -t 2 ]] || return 1
+  return 0
+}
+
+color_enabled() {
+  chrome_enabled || return 1
+  [[ -z "${NO_COLOR:-}" ]] || return 1
+  [[ -n "${TERM:-}" && "${TERM}" != "dumb" ]] || return 1
+  return 0
+}
+
+# ── Palette Tokyo Night (R G B) ─────────────────────────────────────────
+PF_LAV="197 201 245"    # #c5c9f5 lavande
+PF_SKY="125 207 255"    # #7dcfff bleu ciel
+PF_INDIGO="122 162 247" # #7aa2f7 indigo
+PF_PURPLE="187 154 247" # #bb9af7 violet
+PF_BANNER_ROWS=9
+PF_BANNER_LARGE_COLS=76
+PF_BANNER_MEDIUM_COLS=38
+
+# Mode de couleur : true (24 bits), 256, 16 ou none → REPLY.
+# (Pas de sous-shell : chrome_enabled teste que stdout est un terminal.)
+color_mode() {
+  REPLY=none
+  color_enabled || return 0
+  case "${COLORTERM:-}" in
+    *truecolor* | *24bit*)
+      REPLY=true
+      return 0
+      ;;
+  esac
+  case "${TERM:-}" in
+    *direct*) REPLY=true ;;
+    *256color*) REPLY=256 ;;
+    *) REPLY=16 ;;
+  esac
+}
+
+# Niveau du cube xterm (0, 95, 135, 175, 215, 255) le plus proche → REPLY.
+pf_q256() {
+  local v=$1
+  if ((v < 48)); then
+    REPLY=0
+  elif ((v < 115)); then
+    REPLY=1
+  else
+    REPLY=$(((v - 35) / 40))
+  fi
+}
+
+# pf_sgr KIND(38|48) MODE R G B CODE16 → REPLY (séquence d'échappement).
+# CODE16 : code SGR de premier plan pour les terminaux à 16 couleurs.
+pf_sgr() {
+  local kind=$1 mode=$2 r=$3 g=$4 b=$5 c16=$6 qr qg qb
+  case "$mode" in
+    true) REPLY=$'\033['"${kind};2;${r};${g};${b}m" ;;
+    256)
+      pf_q256 "$r"
+      qr=$REPLY
+      pf_q256 "$g"
+      qg=$REPLY
+      pf_q256 "$b"
+      qb=$REPLY
+      REPLY=$'\033['"${kind};5;$((16 + 36 * qr + 6 * qg + qb))m"
+      ;;
+    16)
+      if ((kind == 48)); then c16=$((c16 + 10)); fi
+      REPLY=$'\033['"${c16}m"
+      ;;
+    *) REPLY="" ;;
+  esac
+}
+
+# pf_text_seq MODE → REPLY : séquence « bleu clair » (texte, spinner).
+pf_text_seq() {
+  # shellcheck disable=SC2086
+  pf_sgr 38 "$1" $PF_SKY 36
+}
+
+# Dégradé vertical lavande → bleu ciel → indigo : pf_grad LIGNE TOTAL
+# renseigne PF_R PF_G PF_B PF_C.
+pf_grad() {
+  local row=$1 total=$2 t
+  local -a a b
+  t=$((row * 1000 / (total - 1)))
+  if ((t <= 250)); then
+    PF_C=96
+  elif ((t <= 750)); then
+    PF_C=36
+  else
+    PF_C=34
+  fi
+  if ((t <= 500)); then
+    read -r -a a <<<"$PF_LAV"
+    read -r -a b <<<"$PF_SKY"
+    t=$((t * 2))
+  else
+    read -r -a a <<<"$PF_SKY"
+    read -r -a b <<<"$PF_INDIGO"
+    t=$(((t - 500) * 2))
+  fi
+  PF_R=$((a[0] + (b[0] - a[0]) * t / 1000))
+  PF_G=$((a[1] + (b[1] - a[1]) * t / 1000))
+  PF_B=$((a[2] + (b[2] - a[2]) * t / 1000))
+}
+
+# Grille de pixels « PACKFIND » : 7 lignes de lettres (#) + 2 lignes de
+# gouttes violettes (D). Remplit PF_GRID et PF_GRID_W.
+PF_GRID=()
+PF_GRID_W=0
+pf_build_grid() {
+  local -a glyphs=(
+    '####|#..#|#..#|####|#...|#...|#...' # P
+    '.##.|#..#|#..#|####|#..#|#..#|#..#' # A
+    '.###|#...|#...|#...|#...|#...|.###' # C
+    '#..#|#.#.|##..|##..|#.#.|#..#|#..#' # K
+    '####|#...|#...|###.|#...|#...|#...' # F
+    '###|.#.|.#.|.#.|.#.|.#.|###'        # I
+    '#..#|##.#|##.#|#.##|#.##|#..#|#..#' # N
+    '###.|#..#|#..#|#..#|#..#|#..#|###.' # D
+  )
+  local -a glyph
+  local g r
+  PF_GRID=()
+  for r in 0 1 2 3 4 5 6; do
+    PF_GRID[r]=""
+  done
+  for g in "${!glyphs[@]}"; do
+    IFS='|' read -r -a glyph <<<"${glyphs[g]}"
+    for r in 0 1 2 3 4 5 6; do
+      if ((g > 0)); then PF_GRID[r]+="."; fi
+      PF_GRID[r]+="${glyph[r]}"
+    done
+  done
+  PF_GRID_W=${#PF_GRID[0]}
+  # Gouttes sous les jambages : deux lignes, pixels isolés.
+  local -a drip1=(0 8 12 20 26 32 35)
+  local -a drip2=(8 26)
+  local line x
+  line=$(printf '%*s' "$PF_GRID_W" '')
+  line=${line// /.}
+  PF_GRID[7]=$line
+  PF_GRID[8]=$line
+  for x in "${drip1[@]}"; do
+    PF_GRID[7]="${PF_GRID[7]:0:x}D${PF_GRID[7]:x+1}"
+  done
+  for x in "${drip2[@]}"; do
+    PF_GRID[8]="${PF_GRID[8]:0:x}D${PF_GRID[8]:x+1}"
+  done
+}
+
+# Écrit N espaces sur stderr (centrage).
+pf_pad() {
+  local n=$1
+  ((n > 0)) || return 0
+  printf '%*s' "$n" '' >&2
+}
+
+terminal_cols() {
+  local cols=""
+  if [[ -t 2 ]]; then
+    cols=$(stty size <&2 2>/dev/null | awk '{ print $2 }' || true)
+  fi
+  if [[ ! "$cols" =~ ^[1-9][0-9]*$ ]] && command -v tput >/dev/null 2>&1; then
+    cols=$(tput cols 2>/dev/null || true)
+  fi
+  if [[ ! "$cols" =~ ^[1-9][0-9]*$ ]]; then
+    cols=${COLUMNS:-}
+  fi
+  if [[ ! "$cols" =~ ^[1-9][0-9]*$ ]] && [[ -r /dev/tty ]]; then
+    cols=$(stty size </dev/tty 2>/dev/null | awk '{ print $2 }' || true)
+  fi
+  if [[ ! "$cols" =~ ^[1-9][0-9]*$ ]]; then
+    cols=80
+  fi
+  printf '%s\n' "$cols"
+}
+
+print_banner() {
+  chrome_enabled || return 0
+  local cols mode reset=$'\033[0m' r x y top bot tc bc seq prev
+  local -a fg=() bg=()
+  cols=$(terminal_cols)
+  color_mode
+  mode=$REPLY
+  pf_build_grid
+  # Séquences de couleur par ligne de pixels (dégradé) et pour les gouttes.
+  for r in 0 1 2 3 4 5 6; do
+    pf_grad "$r" 7
+    pf_sgr 38 "$mode" "$PF_R" "$PF_G" "$PF_B" "$PF_C"
+    fg[r]=$REPLY
+    pf_sgr 48 "$mode" "$PF_R" "$PF_G" "$PF_B" "$PF_C"
+    bg[r]=$REPLY
+  done
+  # shellcheck disable=SC2086
+  pf_sgr 38 "$mode" $PF_PURPLE 95
+  fg[7]=$REPLY
+  fg[8]=$REPLY
+  # shellcheck disable=SC2086
+  pf_sgr 48 "$mode" $PF_PURPLE 95
+  bg[7]=$REPLY
+  bg[8]=$REPLY
+  printf '\n' >&2
+  if ((cols >= PF_BANNER_LARGE_COLS)); then
+    # Grand format : un pixel = 2 colonnes × 1 ligne (carré à l'écran).
+    for ((y = 0; y < PF_BANNER_ROWS; y++)); do
+      pf_pad $(((cols - PF_BANNER_LARGE_COLS) / 2))
+      prev=""
+      for ((x = 0; x < PF_GRID_W; x++)); do
+        case "${PF_GRID[y]:x:1}" in
+          '#')
+            if [[ "$prev" != "#" ]]; then printf '%s' "${fg[y]}" >&2; fi
+            printf '██' >&2
+            prev="#"
+            ;;
+          D)
+            if [[ "$prev" != "D" ]]; then printf '%s' "${fg[y]}" >&2; fi
+            printf '▀▀' >&2
+            prev="D"
+            ;;
+          *)
+            printf '  ' >&2
+            prev=""
+            ;;
+        esac
+      done
+      printf '%s\n' "$reset" >&2
+    done
+  elif ((cols >= PF_BANNER_MEDIUM_COLS)); then
+    # Format moyen : demi-blocs ▀ ▄ █, un pixel = 1 colonne × ½ ligne.
+    for ((y = 0; y < PF_BANNER_ROWS; y += 2)); do
+      pf_pad $(((cols - PF_BANNER_MEDIUM_COLS) / 2))
+      for ((x = 0; x < PF_GRID_W; x++)); do
+        top=${PF_GRID[y]:x:1}
+        bot="."
+        if ((y + 1 < PF_BANNER_ROWS)); then bot=${PF_GRID[y + 1]:x:1}; fi
+        tc=0
+        bc=0
+        [[ "$top" == "." ]] || tc=1
+        [[ "$bot" == "." ]] || bc=1
+        if ((tc && bc)); then
+          if [[ -n "${fg[y]}" ]]; then
+            printf '%s%s▀%s' "${fg[y]}" "${bg[y + 1]}" "$reset" >&2
+          else
+            printf '█' >&2
+          fi
+        elif ((tc)); then
+          printf '%s▀%s' "${fg[y]}" "$reset" >&2
+        elif ((bc)); then
+          printf '%s▄%s' "${fg[y + 1]}" "$reset" >&2
+        else
+          printf ' ' >&2
+        fi
+      done
+      printf '\n' >&2
+    done
+  else
+    pf_pad $(((cols - 8) / 2))
+    # shellcheck disable=SC2086
+    pf_sgr 38 "$mode" $PF_SKY 36
+    printf '%spackfind%s\n' "$REPLY" "$reset" >&2
+  fi
+  # Ligne d'état centrée, en bleu clair.
+  local tag="chercher · installer · retirer  —  v${VERSION}"
+  pf_text_seq "$mode"
+  seq=$REPLY
+  printf '\n' >&2
+  pf_pad $(((cols - ${#tag}) / 2))
+  printf '%s%s%s\n\n' "$seq" "$tag" "$reset" >&2
+}
+
+stop_spinner() {
+  local pid=${SPINNER_PID:-}
+  SPINNER_PID=""
+  if [[ -n "$pid" ]]; then
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+  if ((SPINNER_ACTIVE)); then
+    printf '\r\033[K\033[?25h' >&2
+    SPINNER_ACTIVE=0
+  fi
+}
+
+start_spinner() {
+  local seq="" reset="" lead="" cols mode
+  chrome_enabled || return 0
+  [[ -z "$SPINNER_PID" ]] || return 0
+  color_mode
+  mode=$REPLY
+  pf_text_seq "$mode"
+  seq=$REPLY
+  [[ -z "$seq" ]] || reset=$'\033[0m'
+  # Centré : spinner + espace + 35 caractères de message.
+  cols=$(terminal_cols)
+  if ((cols > 37)); then
+    lead=$(printf '%*s' $(((cols - 37) / 2)) '')
+  fi
+  SPINNER_ACTIVE=1
+  (
+    set +e
+    trap 'printf "\r\033[K\033[?25h" >&2; exit 0' TERM INT
+    # Délai court : un cache chaud ou un yay instantané n'affiche rien.
+    sleep 0.12
+    frames=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
+    i=0
+    msg='Chargement de la liste des paquets…'
+    printf '\033[?25l' >&2
+    while true; do
+      printf '\r\033[K%s%s%s %s%s' "$lead" "$seq" "${frames[i]}" "$msg" "$reset" >&2
+      i=$(((i + 1) % ${#frames[@]}))
+      sleep 0.08
+    done
+  ) &
+  SPINNER_PID=$!
+}
+
+# Thème fzf Tokyo Night. Vert #9ece6a, rouge #f7768e (retrait), fond sombre
+# #1a1b26 pour le texte des boutons.
+fzf_theme() {
+  local base accent
+  base='fg:#c0caf5,hl:#7dcfff,fg+:#c0caf5,bg+:#292e42,hl+:#7dcfff'
+  base+=',info:#7aa2f7,border:#7aa2f7,label:#c5c9f5,prompt:#c5c9f5'
+  base+=',spinner:#bb9af7,gutter:-1'
+  case "${1:-normal}" in
+    remove) accent='pointer:#f7768e,marker:#f7768e,header:#f7768e' ;;
+    menu) accent='bg+:#9ece6a,fg+:#1a1b26,hl+:#1a1b26,pointer:#1a1b26,marker:#1a1b26,header:#7dcfff' ;;
+    *) accent='pointer:#9ece6a,marker:#bb9af7,header:#7dcfff' ;;
+  esac
+  printf '%s,%s\n' "$base" "$accent"
+}
+
+info() {
+  stop_spinner
+  printf 'packfind: %s\n' "$1" >&2
+}
+
+die() {
+  info "$1"
+  exit 1
+}
+
+usage() {
+  cat <<EOF
+packfind ${VERSION} — chercher et installer des paquets avec fzf
+
+Utilisation :
+  packfind [options] [requête initiale]
+  packfind --pacman [requête]
+  packfind --aur [requête]
+  packfind --all [requête]
+  packfind --remove [requête]
+
+Sans option de source, dans un terminal, un menu fzf propose :
+  Paquets officiels (pacman)
+  AUR (yay/paru)
+
+Options :
+  -a, --all            Dépôts officiels et AUR (sans menu)
+      --pacman         Dépôts officiels seulement, via pacman (sans menu)
+      --aur            AUR seulement, via yay ou paru (sans menu)
+  -r, --remove         Retirer des paquets explicitement installés
+  -R, --refresh        Ignorer le cache et retélécharger la liste
+  -n, --dry-run        Afficher la commande sans l'exécuter
+      --review         Ne pas passer --noconfirm (relecture du PKGBUILD)
+      --select LISTE   Paquets séparés par des virgules, sans ouvrir fzf
+  -l, --list           Afficher la liste et quitter (la requête filtre)
+      --preview PAQUET Afficher la fiche condensée (--remove : paquet installé)
+      --pkgbuild PAQUET
+                       Afficher le PKGBUILD AUR
+      --no-banner      Sans bandeau ni animation au lancement
+  -h, --help           Cette aide
+      --version        Afficher la version
+
+Raccourcis du sélecteur :
+  Tab                  Ajouter ou retirer de la sélection
+  Maj-Tab              Retirer de la sélection
+  Entrée               Installer ou retirer la sélection
+  Échap                Annuler
+  ?  /  alt-p          Masquer ou afficher l'aperçu (fiche condensée)
+  alt-j / alt-k        Défiler l'aperçu
+  alt-d / alt-u        Demi-page dans l'aperçu
+  alt-b / alt-B        PKGBUILD AUR, puis retour à la fiche
+  ctrl-r               Rafraîchir la liste
+
+La requête « installé » ne garde que les paquets déjà présents.
+
+Variables :
+  AUR_HELPER           yay ou paru (défaut : yay s'il est là, sinon paru)
+  PACKFIND_CACHE_TTL    Durée du cache en secondes (défaut : 43200, 0 = toujours)
+  PACKFIND_NO_BANNER    Comme --no-banner s'il est non vide
+  PACKFIND_PREVIEW_FULL Fiche complète (sortie brute de pacman/yay) s'il est non vide
+  NO_COLOR             Pas de couleur (marque « installé », bandeau, animation)
+
+Exemples :
+  packfind firefox
+  packfind --pacman bash
+  packfind --aur firefox
+  packfind --all linux
+  packfind --remove
+  packfind --pacman --dry-run --select bash
+  packfind --dry-run --select yay-bin
+  AUR_HELPER=paru packfind
+EOF
+}
+
+version_ge() {
+  local minimum="$1"
+  local actual="$2"
+  printf '%s\n%s\n' "$minimum" "$actual" | sort -C -V
+}
+
+validate_token() {
+  local token="$1"
+  [[ "$token" =~ $TOKEN_RE ]] || die "Nom de paquet refusé : ${token}"
+}
+
+cache_dir() {
+  printf '%s\n' "${XDG_CACHE_HOME:-$HOME/.cache}/packfind"
+}
+
+format_age() {
+  local seconds="$1"
+  if ((seconds < 15)); then
+    printf "à l'instant"
+  elif ((seconds < 60)); then
+    printf 'il y a %d s' "$seconds"
+  elif ((seconds < 3600)); then
+    printf 'il y a %d min' $((seconds / 60))
+  elif ((seconds < 86400)); then
+    printf 'il y a %d h' $((seconds / 3600))
+  else
+    printf 'il y a %d j' $((seconds / 86400))
+  fi
+}
+
+require_pacman() {
+  command -v pacman >/dev/null 2>&1 || die "pacman est introuvable. packfind vise Arch Linux et ses dérivés (EndeavourOS, CachyOS, …)."
+}
+
+require_fzf() {
+  local ver
+  command -v fzf >/dev/null 2>&1 || die "$(cat <<'EOF'
+fzf est introuvable.
+Installez-le :
+  sudo pacman -S fzf
+EOF
+)"
+  ver=$(fzf --version | awk 'NR == 1 { print $1 }')
+  [[ -n "$ver" ]] || die "Impossible de lire la version de fzf."
+  version_ge "0.42" "$ver" || die "fzf ${ver} est trop ancien. Il faut fzf 0.42 ou plus récent."
+}
+
+helper_present() {
+  local requested="" candidate=""
+  if [[ -n "$HELPER_BIN" ]]; then
+    return 0
+  fi
+  if [[ -n "${AUR_HELPER:-}" ]]; then
+    requested="$AUR_HELPER"
+    candidate=$(type -P -- "$requested" || true)
+    [[ -n "$candidate" ]] || return 1
+    case "$(basename -- "$candidate")" in
+      yay | paru) return 0 ;;
+      *) return 1 ;;
+    esac
+  fi
+  type -P yay >/dev/null 2>&1 && return 0
+  type -P paru >/dev/null 2>&1 && return 0
+  return 1
+}
+
+detect_helper() {
+  local requested="" candidate=""
+  if [[ -n "$HELPER_BIN" ]]; then
+    return 0
+  fi
+  if [[ -n "${AUR_HELPER:-}" ]]; then
+    requested="$AUR_HELPER"
+    candidate=$(type -P -- "$requested" || true)
+    if [[ -z "$candidate" ]]; then
+      die "AUR_HELPER=${requested} est introuvable dans le PATH."
+    fi
+    case "$(basename -- "$candidate")" in
+      yay | paru) ;;
+      *)
+        die "AUR_HELPER=${requested} n'est ni yay ni paru."
+        ;;
+    esac
+    HELPER_BIN="$candidate"
+    HELPER_NAME=$(basename -- "$candidate")
+    return 0
+  fi
+  if candidate=$(type -P yay); then
+    HELPER_BIN="$candidate"
+    HELPER_NAME="yay"
+    return 0
+  fi
+  if candidate=$(type -P paru); then
+    HELPER_BIN="$candidate"
+    HELPER_NAME="paru"
+    return 0
+  fi
+  die "$(cat <<'EOF'
+Aucun assistant AUR trouvé (yay ou paru).
+
+Installez yay :
+  git clone https://aur.archlinux.org/yay-bin.git
+  cd yay-bin && makepkg -si
+
+Ou paru :
+  git clone https://aur.archlinux.org/paru-bin.git
+  cd paru-bin && makepkg -si
+
+Ensuite, AUR_HELPER=yay ou AUR_HELPER=paru force l'assistant si les deux sont installés.
+EOF
+)"
+}
+
+ensure_cache_ttl() {
+  [[ "$CACHE_TTL" =~ ^[0-9]+$ ]] || die "PACKFIND_CACHE_TTL doit être un nombre de secondes (actuel : ${CACHE_TTL})."
+}
+
+fetch_names() {
+  local mode="$1"
+  local dest="$2"
+  local dir tmp rc
+  dir=$(cache_dir)
+  mkdir -p -- "$dir"
+  tmp=$(mktemp "${dir}/.partial.XXXXXX")
+  local sorted="${tmp}.sorted"
+  TEMP_FILES+=("$tmp" "$sorted")
+
+  if chrome_enabled; then
+    start_spinner
+  elif [[ "$mode" == "aur" ]]; then
+    info "Téléchargement de la liste AUR via ${HELPER_NAME}…"
+  elif [[ "$mode" == "pacman" ]]; then
+    info "Téléchargement de la liste des dépôts officiels via pacman…"
+  else
+    info "Téléchargement des dépôts et de l'AUR via ${HELPER_NAME}…"
+  fi
+
+  if [[ "$mode" == "aur" ]]; then
+    set +e
+    "$HELPER_BIN" -Slqa >"$tmp"
+    rc=$?
+    set -e
+    if ((rc != 0)); then
+      die "Échec de ${HELPER_NAME} -Slqa (code ${rc})."
+    fi
+    awk 'NF && $0 ~ /^[A-Za-z0-9_@+][A-Za-z0-9_@.+-]*$/ { print }' "$tmp" | LC_ALL=C sort -u >"$sorted"
+  elif [[ "$mode" == "pacman" ]]; then
+    set +e
+    pacman -Sl >"$tmp"
+    rc=$?
+    set -e
+    if ((rc != 0)); then
+      die "Échec de pacman -Sl (code ${rc})."
+    fi
+    awk '
+      $1 ~ /^[A-Za-z0-9_@+][A-Za-z0-9_@.+-]*$/ &&
+      $2 ~ /^[A-Za-z0-9_@+][A-Za-z0-9_@.+-]*$/ {
+        print $1 "/" $2
+      }
+    ' "$tmp" | LC_ALL=C sort -u >"$sorted"
+  elif [[ "$mode" == "all" ]]; then
+    set +e
+    "$HELPER_BIN" -Sl >"$tmp"
+    rc=$?
+    set -e
+    if ((rc != 0)); then
+      die "Échec de ${HELPER_NAME} -Sl (code ${rc})."
+    fi
+    awk '
+      $1 ~ /^[A-Za-z0-9_@+][A-Za-z0-9_@.+-]*$/ &&
+      $2 ~ /^[A-Za-z0-9_@+][A-Za-z0-9_@.+-]*$/ {
+        print $1 "/" $2
+      }
+    ' "$tmp" | LC_ALL=C sort -u >"$sorted"
+  else
+    die "Mode de liste inconnu : ${mode}."
+  fi
+
+  if [[ ! -s "$sorted" ]]; then
+    if [[ "$mode" == "pacman" ]]; then
+      die "La liste renvoyée par pacman est vide."
+    fi
+    die "La liste renvoyée par ${HELPER_NAME} est vide."
+  fi
+  mv -f -- "$sorted" "$dest"
+  rm -f -- "$tmp"
+  stop_spinner
+}
+
+ensure_list() {
+  local dir dest now mtime age stale
+  ensure_cache_ttl
+  dir=$(cache_dir)
+  mkdir -p -- "$dir"
+  if [[ "$MODE" == "pacman" ]]; then
+    dest="${dir}/list-pacman.txt"
+  else
+    dest="${dir}/list-${MODE}-${HELPER_NAME}.txt"
+  fi
+  stale=1
+  if [[ "$REFRESH" -eq 0 && -s "$dest" ]]; then
+    now=$(date +%s)
+    mtime=$(stat -c %Y -- "$dest")
+    age=$((now - mtime))
+    if ((age < 0)); then
+      age=0
+    fi
+    if ((CACHE_TTL == 0)); then
+      stale=1
+    elif ((age < CACHE_TTL)); then
+      stale=0
+      CACHE_AGE=$age
+    fi
+  fi
+  if ((stale == 1)); then
+    fetch_names "$MODE" "$dest"
+    CACHE_AGE=0
+  fi
+  LIST_FILE=$dest
+}
+
+annotate_installed() {
+  local list="$1"
+  local installed use_color rc
+  installed=$(mktemp)
+  TEMP_FILES+=("$installed")
+  set +e
+  pacman -Qq >"$installed" 2>/dev/null
+  rc=$?
+  set -e
+  if ((rc > 1)); then
+    : >"$installed"
+    info "Lecture des paquets installés impossible. Les marques sont ignorées."
+  fi
+  use_color=1
+  if [[ -n "${NO_COLOR:-}" ]]; then
+    use_color=0
+  fi
+  awk -v instfile="$installed" -v color="$use_color" '
+    BEGIN {
+      while ((getline line < instfile) > 0) {
+        if (line != "") inst[line] = 1
+      }
+      close(instfile)
+    }
+    NF == 0 { next }
+    {
+      name = $0
+      slash = index($0, "/")
+      if (slash > 0) name = substr($0, slash + 1)
+      if (name in inst) {
+        if (color == 1) printf "%s\t\033[32minstallé\033[0m\n", $0
+        else printf "%s\tinstallé\n", $0
+      } else {
+        print
+      }
+    }
+  ' "$list"
+}
+
+prepare_view() {
+  local annotated rc
+  require_pacman
+  annotated=$(mktemp)
+  TEMP_FILES+=("$annotated")
+  if [[ "$MODE" == "remove" ]]; then
+    set +e
+    case "${SOURCE:-}" in
+      pacman) pacman -Qqen >"$annotated" ;;
+      aur) pacman -Qqem >"$annotated" ;;
+      *) pacman -Qqe >"$annotated" ;;
+    esac
+    rc=$?
+    set -e
+    if ((rc > 1)); then
+      die "pacman a échoué en listant les paquets installés (code ${rc})."
+    fi
+    LC_ALL=C sort -u -o "$annotated" "$annotated"
+    CACHE_AGE=0
+  elif [[ "$MODE" == "pacman" ]]; then
+    ensure_list
+    annotate_installed "$LIST_FILE" >"$annotated"
+  else
+    detect_helper
+    ensure_list
+    annotate_installed "$LIST_FILE" >"$annotated"
+  fi
+  if [[ ! -s "$annotated" ]]; then
+    if [[ "$MODE" == "remove" ]]; then
+      die "Aucun paquet explicitement installé."
+    fi
+    die "La liste de paquets est vide."
+  fi
+  VIEW_FILE=$annotated
+  VIEW_COUNT=$(awk 'END { print NR + 0 }' "$VIEW_FILE")
+}
+
+strip_spec() {
+  local spec="$1"
+  spec=${spec%%[[:space:]]*}
+  spec=$(printf '%s' "$spec" | sed $'s/\033\\[[0-9;]*m//g')
+  spec=${spec%$'\r'}
+  printf '%s\n' "$spec"
+}
+
+# Fiche condensée : quelques champs clés, en français, une ligne chacun.
+# Comprend les libellés anglais et français de pacman, yay et paru.
+condense_info() {
+  local installed="$1"
+  awk -v installed="$installed" '
+    function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+    function none(v) { v = tolower(v); return v == "" || v == "--" || v == "none" || v == "aucun" || v == "aucune" || v == "no" || v == "non" }
+    function optn(v) { if (none(v)) return 0; return index(v, ": ") > 0 ? 1 : nwords(v) }
+    function nwords(v,   n, a) { if (none(v)) return 0; n = split(v, a, /[ \t]+/); return n }
+    function show(label, v) { if (v != "") printf "%s : %s\n", label, v }
+    /^[^ \t][^:]*[ \t]:( |$)/ {
+      i = index($0, " :")
+      key = tolower(trim(substr($0, 1, i)))
+      val = trim(substr($0, i + 2))
+      cur = ""
+      if (key == "name" || key == "nom") { cur = "name"; name = val }
+      else if (key == "version") { cur = "version"; version = val }
+      else if (key == "description") { cur = "desc"; desc = val }
+      else if (key == "repository" || key ~ /^d..?p..?t$/) { cur = "repo"; repo = val }
+      else if (key == "url") { cur = "url"; url = val }
+      else if (key == "depends on" || key ~ /^d..?pend de$/) { cur = "deps"; deps += nwords(val) }
+      else if (key ~ /^optional deps/ || key ~ /^d..?pendances opt/) { cur = "opt"; opt += optn(val) }
+      else if (key ~ /^make deps/ || key ~ /compilation/ || key ~ /^d..?pendances cr/) { cur = "make"; mk += nwords(val) }
+      else if (key == "votes") { votes = val }
+      else if (key ~ /^popularit/) { pop = val }
+      else if (key == "maintainer" || key == "mainteneur") { maint = val }
+      else if (key == "last modified" || key ~ /^derni..?re modification/ || key ~ /^modifi..? le$/) { mod = val }
+      else if (key == "out-of-date" || key ~ /^p..?rim/ || key ~ /^obsol/) { ood = val }
+      next
+    }
+    /^[ \t]+[^ \t]/ {
+      if (cur == "deps") deps += nwords(trim($0))
+      else if (cur == "opt") opt += optn(trim($0))
+      else if (cur == "make") mk += nwords(trim($0))
+      else if (cur == "desc") desc = desc " " trim($0)
+      next
+    }
+    END {
+      show("Nom        ", name)
+      show("Version    ", version)
+      show("Source     ", repo)
+      show("Description", desc)
+      show("URL        ", url)
+      if (installed != "") show("Installé   ", installed)
+      if (votes != "" || pop != "") {
+        s = ""
+        if (votes != "") s = votes " votes"
+        if (pop != "") s = s (s != "" ? " · " : "") "popularité " pop
+        show("AUR        ", s)
+      }
+      if (maint != "") show("Mainteneur ", maint)
+      if (mod != "") show("Mise à jour", mod)
+      if (ood != "" && !none(ood)) show("Périmé     ", ood)
+      s = deps + 0 ""
+      if (opt > 0) s = s " (+" opt " optionnelles)"
+      if (mk > 0) s = s " · compilation : " mk
+      show("Dépendances", s)
+    }
+  '
+}
+
+installed_label() {
+  local name="$1" ver
+  if ver=$(pacman -Q -- "$name" 2>/dev/null); then
+    printf 'oui (%s)\n' "${ver#* }"
+  else
+    printf 'non\n'
+  fi
+}
+
+run_preview() {
+  local token pkg name raw rc
+  token=$(strip_spec "$1")
+  validate_token "$token"
+  name=${token##*/}
+  local -a cmd=()
+  if [[ "$MODE" == "remove" ]]; then
+    require_pacman
+    cmd=(pacman -Qi "$name")
+  elif [[ "$MODE" == "pacman" ]]; then
+    require_pacman
+    cmd=(pacman -Si "$token")
+  else
+    detect_helper
+    if [[ "$token" == aur/* || "$token" != */* ]]; then
+      pkg=${token#aur/}
+      cmd=("$HELPER_BIN" -Siia "$pkg")
+    else
+      cmd=("$HELPER_BIN" -Sii "$token")
+    fi
+  fi
+  if [[ -n "${PACKFIND_PREVIEW_FULL:-}" ]]; then
+    "${cmd[@]}"
+    return
+  fi
+  set +e
+  raw=$("${cmd[@]}")
+  rc=$?
+  set -e
+  if ((rc != 0)) || [[ -z "$raw" ]]; then
+    [[ -n "$raw" ]] && printf '%s\n' "$raw"
+    return "$rc"
+  fi
+  condense_info "$(installed_label "$name")" <<<"$raw"
+}
+
+pkgbuild_starts_clean() {
+  local file="$1"
+  local first
+  first=$(head -n 1 -- "$file" || true)
+  [[ "$first" =~ ^(#|[A-Za-z_][A-Za-z0-9_]*=) ]]
+}
+
+run_pkgbuild() {
+  local token pkg tmp
+  token=$(strip_spec "$1")
+  validate_token "$token"
+  if [[ "$MODE" == "pacman" ]]; then
+    require_pacman
+    info "Pas de PKGBUILD AUR pour ${token}. Fiche du dépôt :"
+    pacman -Si "$token"
+    return 0
+  fi
+  detect_helper
+  if [[ "$token" == */* && "$token" != aur/* ]]; then
+    info "Pas de PKGBUILD AUR pour ${token}. Fiche du dépôt :"
+    "$HELPER_BIN" -Sii "$token"
+    return 0
+  fi
+  pkg=${token#aur/}
+  if [[ "$HELPER_NAME" == "yay" ]]; then
+    tmp=$(mktemp)
+    TEMP_FILES+=("$tmp")
+    "$HELPER_BIN" -Gpa "$pkg" >"$tmp"
+    # omarchy-pkg-aur-install coupe les 4 premières lignes. On ne le fait
+    # que lorsque yay préfixe le PKGBUILD d'un en-tête.
+    if pkgbuild_starts_clean "$tmp"; then
+      cat -- "$tmp"
+    else
+      tail -n +5 -- "$tmp"
+    fi
+  else
+    "$HELPER_BIN" -Gp "$pkg"
+  fi
+}
+
+load_select() {
+  local raw="$1" part token
+  local -a parts=()
+  TARGETS=()
+  local IFS=','
+  read -r -a parts <<<"$raw"
+  for part in "${parts[@]}"; do
+    token=${part//[[:space:]]/}
+    [[ -z "$token" ]] && continue
+    validate_token "$token"
+    TARGETS+=("$token")
+  done
+  if ((${#TARGETS[@]} == 0)); then
+    die "--select ne contient aucun paquet."
+  fi
+}
+
+parse_selection() {
+  local line token
+  TARGETS=()
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    token=${line%%[[:space:]]*}
+    token=$(printf '%s' "$token" | sed $'s/\033\\[[0-9;]*m//g')
+    token=${token%$'\r'}
+    [[ -z "$token" ]] && continue
+    validate_token "$token"
+    TARGETS+=("$token")
+  done
+}
+
+print_cmd() {
+  local part q
+  local -a quoted=()
+  for part in "$@"; do
+    printf -v q '%q' "$part"
+    quoted+=("$q")
+  done
+  local IFS=' '
+  printf '%s\n' "${quoted[*]}"
+}
+
+build_action_argv() {
+  local token
+  ACTION_ARGV=()
+  if [[ "$MODE" == "remove" ]]; then
+    ACTION_ARGV=(sudo pacman -Rns)
+  elif [[ "$MODE" == "pacman" ]]; then
+    ACTION_ARGV=(sudo pacman -S)
+  else
+    detect_helper
+    ACTION_ARGV=("$HELPER_NAME" -S)
+  fi
+  if [[ "$REVIEW" -eq 0 ]]; then
+    ACTION_ARGV+=(--noconfirm)
+  fi
+  for token in "${TARGETS[@]}"; do
+    if [[ "$MODE" == "remove" ]]; then
+      ACTION_ARGV+=("${token##*/}")
+    elif [[ "$MODE" == "pacman" || "$token" == */* ]]; then
+      ACTION_ARGV+=("$token")
+    else
+      ACTION_ARGV+=("aur/${token}")
+    fi
+  done
+}
+
+start_sudo_keepalive() {
+  info "Autorisation sudo pour la durée de l'opération…"
+  sudo -v || die "sudo a échoué."
+  # Prolonge l'horodatage sudo pendant les compilations AUR, comme
+  # omarchy-sudo-keepalive. Le sleep est arrêté avec le script.
+  (
+    set +e
+    sleeper=0
+    trap 'if [[ "$sleeper" != 0 ]]; then kill "$sleeper" 2>/dev/null || true; fi; exit 0' TERM INT
+    while true; do
+      sudo -n true || true
+      sleep 60 &
+      sleeper=$!
+      wait "$sleeper" || true
+      sleeper=0
+      kill -0 "$$" 2>/dev/null || exit 0
+    done
+  ) >/dev/null 2>&1 &
+  SUDO_KEEPALIVE_PID=$!
+}
+
+execute_action() {
+  local -a cmd
+  build_action_argv
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    print_cmd "${ACTION_ARGV[@]}"
+    return 0
+  fi
+  info "Commande : $(print_cmd "${ACTION_ARGV[@]}")"
+  cmd=("${ACTION_ARGV[@]}")
+  if [[ "$MODE" != "remove" && "$MODE" != "pacman" ]]; then
+    cmd[0]=$HELPER_BIN
+  fi
+  start_sudo_keepalive
+  "${cmd[@]}"
+}
+
+self_quoted() {
+  printf '%q' "$(readlink -f -- "$0")"
+}
+
+fzf_header() {
+  local age_label action_label
+  age_label=$(format_age "$CACHE_AGE")
+  if [[ "$MODE" == "remove" ]]; then
+    case "${SOURCE:-}" in
+      pacman) action_label="retrait · dépôts officiels" ;;
+      aur) action_label="retrait · AUR" ;;
+      *) action_label="retrait" ;;
+    esac
+    printf 'packfind · %s · %s paquets explicites\nTab sélectionne · Entrée retire (pacman -Rns) · Échap annule · ? aperçu · ctrl-r rafraîchit' \
+      "$action_label" "$VIEW_COUNT"
+    return 0
+  fi
+  if [[ "$MODE" == "pacman" ]]; then
+    printf 'packfind · dépôts officiels · pacman · %s paquets · liste %s\nTab sélectionne · Entrée installe (pacman -S) · Échap annule · ? aperçu · ctrl-r rafraîchit' \
+      "$VIEW_COUNT" "$age_label"
+    return 0
+  fi
+  if [[ "$MODE" == "all" ]]; then
+    action_label="dépôts + AUR"
+  else
+    action_label="AUR"
+  fi
+  printf 'packfind · %s · %s · %s paquets · liste %s\nTab sélectionne · Entrée installe · Échap annule · ? aperçu · alt-b PKGBUILD · ctrl-r rafraîchit' \
+    "$action_label" "$HELPER_NAME" "$VIEW_COUNT" "$age_label"
+}
+
+fzf_preview_label() {
+  if [[ "$MODE" == "remove" || "$MODE" == "pacman" ]]; then
+    printf '? masque · alt-j/k défile'
+  else
+    printf '? masque · alt-b PKGBUILD · alt-B fiche'
+  fi
+}
+
+run_fzf() {
+  local self preview prompt theme reload selection rc
+  require_fzf
+  if [[ ! -r /dev/tty || ! -w /dev/tty ]]; then
+    die "Pas de terminal pour fzf. Utilisez --list, --preview, ou --dry-run --select."
+  fi
+  self=$(self_quoted)
+  if [[ "$MODE" == "remove" ]]; then
+    prompt='retirer > '
+    theme=remove
+    preview="${self} --remove --preview {1}"
+    reload="${self} --remove --list"
+    case "${SOURCE:-}" in
+      pacman)
+        preview="${self} --remove --pacman --preview {1}"
+        reload="${self} --remove --pacman --list"
+        ;;
+      aur)
+        preview="${self} --remove --aur --preview {1}"
+        reload="${self} --remove --aur --list"
+        ;;
+    esac
+  elif [[ "$MODE" == "all" ]]; then
+    prompt='paquets > '
+    theme=normal
+    preview="${self} --all --preview {1}"
+    reload="${self} --all --list --refresh"
+  elif [[ "$MODE" == "pacman" ]]; then
+    prompt='pacman > '
+    theme=normal
+    preview="${self} --pacman --preview {1}"
+    reload="${self} --pacman --list --refresh"
+  else
+    prompt='AUR > '
+    theme=normal
+    preview="${self} --aur --preview {1}"
+    reload="${self} --aur --list --refresh"
+  fi
+
+  local -a args=(
+    --multi
+    --ansi
+    --height=100%
+    --prompt "$prompt"
+    --header "$(fzf_header)"
+    --preview-label "$(fzf_preview_label)"
+    --preview-label-pos=bottom
+    --preview-window "$PREVIEW_WINDOW"
+    --preview "$preview"
+    --bind '?:toggle-preview,alt-p:toggle-preview'
+    --bind 'alt-d:preview-half-page-down,alt-u:preview-half-page-up'
+    --bind 'alt-k:preview-up,alt-j:preview-down'
+    --bind "ctrl-r:reload:${reload}"
+    --border=rounded
+    --border-label ' packfind '
+    --border-label-pos=3
+    --color "$(fzf_theme "$theme")"
+  )
+  if [[ -n "${NO_COLOR:-}" ]]; then
+    args+=(--no-color)
+  fi
+  if [[ "$MODE" != "remove" && "$MODE" != "pacman" ]]; then
+    local pkgbuild_flags preview_flags
+    pkgbuild_flags="--pkgbuild"
+    preview_flags="--preview"
+    if [[ "$MODE" == "all" ]]; then
+      pkgbuild_flags="--all --pkgbuild"
+      preview_flags="--all --preview"
+    else
+      pkgbuild_flags="--aur --pkgbuild"
+      preview_flags="--aur --preview"
+    fi
+    args+=(
+      --bind "alt-b:change-preview(${self} ${pkgbuild_flags} {1})+change-preview-window[${PKGBUILD_WINDOW}]"
+      --bind "alt-B:change-preview(${self} ${preview_flags} {1})+change-preview-window[${PREVIEW_WINDOW}]"
+    )
+  fi
+  if [[ -n "$QUERY" ]]; then
+    args+=(--query "$QUERY")
+  fi
+
+  set +e
+  selection=$(fzf "${args[@]}" <"$VIEW_FILE")
+  rc=$?
+  set -e
+  if ((rc != 0)) || [[ -z "$selection" ]]; then
+    exit 0
+  fi
+  parse_selection <<<"$selection"
+}
+
+run_list_action() {
+  local rc
+  prepare_view
+  if [[ -n "$QUERY" ]]; then
+    require_fzf
+    set +e
+    fzf --filter "$QUERY" <"$VIEW_FILE"
+    rc=$?
+    set -e
+    if ((rc > 1)); then
+      exit "$rc"
+    fi
+    return 0
+  fi
+  cat -- "$VIEW_FILE"
+}
+
+want_source_menu() {
+  [[ "$ACTION" == "ui" ]] || return 1
+  [[ -z "$SELECT" ]] || return 1
+  [[ "$SOURCE_EXPLICIT" -eq 0 ]] || return 1
+  [[ -t 1 && -t 2 ]] || return 1
+  [[ -r /dev/tty && -w /dev/tty ]] || return 1
+  return 0
+}
+
+pick_source() {
+  want_source_menu || return 0
+  require_fzf
+  local official_line="Paquets officiels (pacman)"
+  local aur_line="AUR (yay/paru)"
+  local header choice rc
+  if ! helper_present; then
+    aur_line="AUR (yay/paru)  — yay/paru introuvable"
+  fi
+  header=$'packfind · choisir la source\n↑↓ choisir · Entrée valide · Échap quitte'
+  set +e
+  local cols margin
+  local -a menu_args=(
+    --prompt 'source > '
+    --header "$header"
+    --height=~12
+    --reverse
+    --cycle
+    --info=hidden
+    --pointer '▶'
+    --border=rounded
+    --border-label ' packfind '
+    --padding '1,2'
+    --color "$(fzf_theme menu)"
+  )
+  cols=$(terminal_cols)
+  margin=$(((cols - 56) / 2))
+  if ((margin > 0)); then
+    menu_args+=(--margin "0,${margin}")
+  fi
+  if [[ -n "${NO_COLOR:-}" ]]; then
+    menu_args+=(--no-color)
+  fi
+  choice=$(printf '%s\n' "$official_line" "$aur_line" | fzf "${menu_args[@]}")
+  rc=$?
+  set -e
+  if ((rc != 0)) || [[ -z "$choice" ]]; then
+    exit 0
+  fi
+  case "$choice" in
+    "Paquets officiels (pacman)")
+      SOURCE="pacman"
+      if [[ "$MODE" != "remove" ]]; then
+        MODE="pacman"
+      fi
+      ;;
+    AUR*)
+      SOURCE="aur"
+      if [[ "$MODE" != "remove" ]]; then
+        MODE="aur"
+      fi
+      detect_helper
+      ;;
+    *)
+      die "Choix de source inconnu : ${choice}"
+      ;;
+  esac
+}
+
+run_ui() {
+  if [[ -n "$SELECT" ]]; then
+    if [[ "$MODE" == "remove" || "$MODE" == "pacman" ]]; then
+      require_pacman
+    else
+      detect_helper
+    fi
+    load_select "$SELECT"
+    execute_action
+    return 0
+  fi
+  USE_CHROME=1
+  print_banner
+  pick_source
+  prepare_view
+  if ! chrome_enabled; then
+    info "${VIEW_COUNT} paquets. Ouverture du sélecteur."
+  fi
+  run_fzf
+  if ((${#TARGETS[@]} == 0)); then
+    exit 0
+  fi
+  execute_action
+}
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      --version)
+        printf 'packfind %s\n' "$VERSION"
+        exit 0
+        ;;
+      -a | --all)
+        [[ "$MODE" == "remove" || "$SOURCE" == "pacman" || "$SOURCE" == "aur" ]] && die "--all et l'option de source sont incompatibles."
+        MODE="all"
+        SOURCE="all"
+        SOURCE_EXPLICIT=1
+        ;;
+      --pacman)
+        [[ "$SOURCE" == "all" || "$SOURCE" == "aur" ]] && die "--pacman et l'option de source sont incompatibles."
+        SOURCE="pacman"
+        SOURCE_EXPLICIT=1
+        if [[ "$MODE" != "remove" ]]; then
+          MODE="pacman"
+        fi
+        ;;
+      --aur)
+        [[ "$SOURCE" == "all" || "$SOURCE" == "pacman" ]] && die "--aur et l'option de source sont incompatibles."
+        SOURCE="aur"
+        SOURCE_EXPLICIT=1
+        if [[ "$MODE" != "remove" ]]; then
+          MODE="aur"
+        fi
+        ;;
+      -r | --remove)
+        [[ "$MODE" == "all" || "$SOURCE" == "all" ]] && die "--all et --remove sont incompatibles."
+        MODE="remove"
+        ;;
+      -R | --refresh)
+        REFRESH=1
+        ;;
+      -n | --dry-run)
+        DRY_RUN=1
+        ;;
+      --review)
+        REVIEW=1
+        ;;
+      --no-banner)
+        NO_BANNER=1
+        ;;
+      -l | --list)
+        ACTION="list"
+        ;;
+      --select)
+        shift
+        [[ $# -ge 1 ]] || die "--select exige une liste de paquets."
+        SELECT="$1"
+        ;;
+      --preview)
+        ACTION="preview"
+        shift
+        [[ $# -ge 1 ]] || die "--preview exige un nom de paquet."
+        SPEC="$1"
+        ;;
+      --pkgbuild)
+        ACTION="pkgbuild"
+        shift
+        [[ $# -ge 1 ]] || die "--pkgbuild exige un nom de paquet."
+        SPEC="$1"
+        ;;
+      --)
+        shift
+        QUERY="$*"
+        break
+        ;;
+      -*)
+        die "Option inconnue : $1 (essayez --help)."
+        ;;
+      *)
+        QUERY="$*"
+        break
+        ;;
+    esac
+    shift
+  done
+}
+
+main() {
+  parse_args "$@"
+  if [[ "$ACTION" != "ui" && -n "$SELECT" ]]; then
+    die "--select s'utilise pour installer ou retirer, pas avec --list, --preview ou --pkgbuild."
+  fi
+  case "$ACTION" in
+    preview)
+      run_preview "$SPEC"
+      ;;
+    pkgbuild)
+      run_pkgbuild "$SPEC"
+      ;;
+    list)
+      run_list_action
+      ;;
+    ui)
+      run_ui
+      ;;
+    *)
+      die "Action interne inconnue."
+      ;;
+  esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi
