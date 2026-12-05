@@ -47,6 +47,7 @@ ACTION_ARGV=()
 TEMP_FILES=()
 SUDO_KEEPALIVE_PID=""
 NO_BANNER=0
+ROWS=0
 USE_CHROME=0
 SPINNER_PID=""
 SPINNER_ACTIVE=0
@@ -54,6 +55,10 @@ SPINNER_ACTIVE=0
 CACHE_TTL="${PACKFIND_CACHE_TTL:-43200}"
 # Aperçu étroit à droite ; en bas (30 %) sous 100 colonnes. Dans fzf, le seuil
 # <N se compare à la largeur du volet d'aperçu (38 % de 100 = 38, 65 % = 65).
+# Première version de fzf avec --list-border, --input-border, --header-border.
+readonly FZF_BOXED_MIN=5800
+# --header-lines-border=inline.
+readonly FZF_INLINE_MIN=7200
 readonly PREVIEW_WINDOW='right:38%:wrap,<40(down:30%:wrap)'
 # Le PKGBUILD a besoin de place : plein volet le temps de le lire.
 readonly PKGBUILD_WINDOW='right:65%:wrap,<65(down:65%:wrap)'
@@ -95,11 +100,68 @@ color_enabled() {
   return 0
 }
 
-# ── Palette Tokyo Night (R G B) ─────────────────────────────────────────
+# ── Palette du bandeau (R G B) ───────────────────────────────────────────
+# Sombre : lavande → bleu ciel → indigo (Tokyo Night). Clair : mêmes teintes,
+# assombries pour rester lisibles sur un fond crème. L'interface fzf, elle,
+# utilise les couleurs ANSI du terminal et suit donc le thème en cours.
+PF_THEME=""
 PF_LAV="197 201 245"    # #c5c9f5 lavande
 PF_SKY="125 207 255"    # #7dcfff bleu ciel
 PF_INDIGO="122 162 247" # #7aa2f7 indigo
 PF_PURPLE="187 154 247" # #bb9af7 violet
+PF_C16_TOP=96
+PF_C16_MID=36
+PF_C16_LOW=34
+PF_C16_DRIP=95
+PF_C16_TEXT=36
+
+# Thème clair ou sombre → PF_THEME. Ordre : PACKFIND_THEME (light/dark),
+# COLORFGBG, requête OSC 11 au terminal (réponse en 0,3 s au plus), sinon
+# sombre. Appelée une fois, de façon paresseuse.
+pf_detect_theme() {
+  [[ -z "$PF_THEME" ]] || return 0
+  local theme="" bg old reply r g b bsl=$'\\'
+  case "${PACKFIND_THEME:-}" in
+    light | dark) theme=${PACKFIND_THEME} ;;
+  esac
+  if [[ -z "$theme" && -n "${COLORFGBG:-}" ]]; then
+    bg=${COLORFGBG##*;}
+    if [[ "$bg" =~ ^[0-9]+$ ]]; then
+      if ((bg == 7 || bg == 15)); then theme=light; else theme=dark; fi
+    fi
+  fi
+  if [[ -z "$theme" && -t 0 && -t 2 && -r /dev/tty && -w /dev/tty ]] &&
+    [[ -n "${TERM:-}" && "${TERM}" != dumb && "${TERM}" != linux ]]; then
+    old=$(stty -g </dev/tty 2>/dev/null || true)
+    if [[ -n "$old" ]]; then
+      stty raw -echo min 0 time 3 </dev/tty 2>/dev/null || true
+      printf '\033]11;?\033%s' "$bsl" >/dev/tty 2>/dev/null || true
+      reply=""
+      IFS= read -r -s -d "$bsl" -t 0.3 reply </dev/tty 2>/dev/null || true
+      stty "$old" </dev/tty 2>/dev/null || true
+      if [[ "$reply" =~ rgb:([0-9a-fA-F]+)/([0-9a-fA-F]+)/([0-9a-fA-F]+) ]]; then
+        # Les composantes ont 1 à 4 chiffres hexadécimaux : on garde les 2 premiers.
+        r=$((16#${BASH_REMATCH[1]:0:2}))
+        g=$((16#${BASH_REMATCH[2]:0:2}))
+        b=$((16#${BASH_REMATCH[3]:0:2}))
+        if (((r * 299 + g * 587 + b * 114) / 1000 > 140)); then theme=light; else theme=dark; fi
+      fi
+    fi
+  fi
+  PF_THEME=${theme:-dark}
+  if [[ "$PF_THEME" == "light" ]]; then
+    PF_LAV="120 70 200"     # violet profond
+    PF_SKY="0 112 180"      # bleu franc
+    PF_INDIGO="30 62 150"   # indigo foncé
+    PF_PURPLE="170 40 190"  # violet vif
+    PF_C16_TOP=35
+    PF_C16_MID=34
+    PF_C16_LOW=34
+    PF_C16_DRIP=35
+    PF_C16_TEXT=34
+  fi
+}
+
 PF_BANNER_ROWS=9
 PF_BANNER_LARGE_COLS=76
 PF_BANNER_MEDIUM_COLS=38
@@ -160,7 +222,7 @@ pf_sgr() {
 # pf_text_seq MODE → REPLY : séquence « bleu clair » (texte, spinner).
 pf_text_seq() {
   # shellcheck disable=SC2086
-  pf_sgr 38 "$1" $PF_SKY 36
+  pf_sgr 38 "$1" $PF_SKY "$PF_C16_TEXT"
 }
 
 # Dégradé vertical lavande → bleu ciel → indigo : pf_grad LIGNE TOTAL
@@ -170,11 +232,11 @@ pf_grad() {
   local -a a b
   t=$((row * 1000 / (total - 1)))
   if ((t <= 250)); then
-    PF_C=96
+    PF_C=$PF_C16_TOP
   elif ((t <= 750)); then
-    PF_C=36
+    PF_C=$PF_C16_MID
   else
-    PF_C=34
+    PF_C=$PF_C16_LOW
   fi
   if ((t <= 500)); then
     read -r -a a <<<"$PF_LAV"
@@ -269,6 +331,7 @@ print_banner() {
   cols=$(terminal_cols)
   color_mode
   mode=$REPLY
+  if [[ "$mode" != none ]]; then pf_detect_theme; fi
   pf_build_grid
   # Séquences de couleur par ligne de pixels (dégradé) et pour les gouttes.
   for r in 0 1 2 3 4 5 6; do
@@ -279,11 +342,11 @@ print_banner() {
     bg[r]=$REPLY
   done
   # shellcheck disable=SC2086
-  pf_sgr 38 "$mode" $PF_PURPLE 95
+  pf_sgr 38 "$mode" $PF_PURPLE "$PF_C16_DRIP"
   fg[7]=$REPLY
   fg[8]=$REPLY
   # shellcheck disable=SC2086
-  pf_sgr 48 "$mode" $PF_PURPLE 95
+  pf_sgr 48 "$mode" $PF_PURPLE "$PF_C16_DRIP"
   bg[7]=$REPLY
   bg[8]=$REPLY
   printf '\n' >&2
@@ -343,7 +406,7 @@ print_banner() {
   else
     pf_pad $(((cols - 8) / 2))
     # shellcheck disable=SC2086
-    pf_sgr 38 "$mode" $PF_SKY 36
+    pf_sgr 38 "$mode" $PF_SKY "$PF_C16_TEXT"
     printf '%spackfind%s\n' "$REPLY" "$reset" >&2
   fi
   # Ligne d'état centrée, en bleu clair.
@@ -374,6 +437,7 @@ start_spinner() {
   [[ -z "$SPINNER_PID" ]] || return 0
   color_mode
   mode=$REPLY
+  if [[ "$mode" != none ]]; then pf_detect_theme; fi
   pf_text_seq "$mode"
   seq=$REPLY
   [[ -z "$seq" ]] || reset=$'\033[0m'
@@ -401,17 +465,18 @@ start_spinner() {
   SPINNER_PID=$!
 }
 
-# Thème fzf Tokyo Night. Vert #9ece6a, rouge #f7768e (retrait), fond sombre
-# #1a1b26 pour le texte des boutons.
+# Thème fzf : couleurs ANSI du terminal (0-15) et -1 (défaut), jamais de RVB,
+# pour suivre le thème d'Omarchy, clair ou sombre. La ligne choisie est une
+# barre pleine largeur en vidéo inverse (fg/bg du terminal échangés), lisible
+# sur tout fond. Menu : bouton vert.
 fzf_theme() {
   local base accent
-  base='fg:#c0caf5,hl:#7dcfff,fg+:#c0caf5,bg+:#292e42,hl+:#7dcfff'
-  base+=',info:#7aa2f7,border:#7aa2f7,label:#c5c9f5,prompt:#c5c9f5'
-  base+=',spinner:#bb9af7,gutter:-1'
+  base='fg:-1,bg:-1,hl:magenta:bold,info:blue,prompt:magenta:bold,marker:magenta:bold'
+  base+=',spinner:magenta,gutter:-1,query:-1:regular,header:-1,pointer:-1'
   case "${1:-normal}" in
-    remove) accent='pointer:#f7768e,marker:#f7768e,header:#f7768e' ;;
-    menu) accent='bg+:#9ece6a,fg+:#1a1b26,hl+:#1a1b26,pointer:#1a1b26,marker:#1a1b26,header:#7dcfff' ;;
-    *) accent='pointer:#9ece6a,marker:#bb9af7,header:#7dcfff' ;;
+    remove) accent='border:red,label:red:bold,fg+:-1:reverse,bg+:-1,hl+:-1:bold:reverse' ;;
+    menu) accent='border:blue,label:blue:bold,fg+:black:bold,bg+:green,hl+:black:bold,gutter:-1' ;;
+    *) accent='border:blue,label:blue:bold,fg+:-1:reverse,bg+:-1,hl+:-1:bold:reverse' ;;
   esac
   printf '%s,%s\n' "$base" "$accent"
 }
@@ -451,6 +516,8 @@ Options :
       --review         Ne pas passer --noconfirm (relecture du PKGBUILD)
       --select LISTE   Paquets séparés par des virgules, sans ouvrir fzf
   -l, --list           Afficher la liste et quitter (la requête filtre)
+      --rows           Avec --list : colonnes alignées avec ligne d'en-tête
+                       (format utilisé par le sélecteur)
       --preview PAQUET Afficher la fiche condensée (--remove : paquet installé)
       --pkgbuild PAQUET
                        Afficher le PKGBUILD AUR
@@ -476,6 +543,7 @@ Variables :
   PACKFIND_CACHE_TTL    Durée du cache en secondes (défaut : 43200, 0 = toujours)
   PACKFIND_NO_BANNER    Comme --no-banner s'il est non vide
   PACKFIND_PREVIEW_FULL Fiche complète (sortie brute de pacman/yay) s'il est non vide
+  PACKFIND_THEME       light ou dark : force le thème du bandeau (sinon détecté)
   NO_COLOR             Pas de couleur (marque « installé », bandeau, animation)
 
 Exemples :
@@ -787,6 +855,55 @@ prepare_view() {
   VIEW_COUNT=$(awk 'END { print NR + 0 }' "$VIEW_FILE")
 }
 
+# Colonnes alignées pour le sélecteur : lit la vue (paquet[TAB installé]) et
+# écrit une ligne d'en-tête puis « jeton TAB affichage ». Le jeton (repo/nom)
+# reste le champ 1 ; fzf n'affiche que le champ 2, sans tabulation, donc les
+# colonnes ne bougent plus selon la longueur des noms.
+format_rows() {
+  local color=1
+  [[ -z "${NO_COLOR:-}" ]] || color=0
+  awk -v color="$color" -v mode="$MODE" -v cap=40 '
+    BEGIN { FS = "\t"; wn = 7; wr = 6; haverepo = 0 }
+    NF == 0 { next }
+    {
+      tok = $1
+      slash = index(tok, "/")
+      if (slash > 0) { repo = substr(tok, 1, slash - 1); name = substr(tok, slash + 1) }
+      else { repo = (mode == "aur") ? "aur" : ""; name = tok }
+      n++
+      T[n] = tok; N[n] = name; R[n] = repo; I[n] = (NF > 1 && $2 != "")
+      if (length(name) > wn) wn = length(name)
+      if (length(repo) > wr) wr = length(repo)
+      if (repo != "") haverepo = 1
+    }
+    function pad(s, w) { return sprintf("%-" w "s", s) }
+    function sp(k,   r) { r = ""; while (k-- > 0) r = r " "; return r }
+    END {
+      if (wn > cap) wn = cap
+      showstate = (mode != "remove")
+      # En-tête (les largeurs visibles sont comptées à la main : « Dépôt: » = 6).
+      h = "Paquet:" sp(wn - 7 + 2)
+      if (haverepo) h = h "Dépôt:" sp(wr - 6 + 2)
+      if (showstate) h = h "État:"
+      if (color == 1) h = "\033[1;34m" h "\033[0m"
+      printf "-\t%s\n", h
+      for (i = 1; i <= n; i++) {
+        nm = N[i]
+        if (length(nm) > wn) nm = substr(nm, 1, wn - 1) "…"
+        line = pad(nm, wn + 2)
+        if (haverepo) {
+          line = line pad(R[i], wr + 2)
+        }
+        if (showstate && I[i]) {
+          if (color == 1) line = line "\033[32m✓ installé\033[0m"
+          else line = line "✓ installé"
+        }
+        printf "%s\t%s\n", T[i], line
+      }
+    }
+  '
+}
+
 strip_spec() {
   local spec="$1"
   spec=${spec%%[[:space:]]*}
@@ -798,13 +915,46 @@ strip_spec() {
 # Fiche condensée : quelques champs clés, en français, une ligne chacun.
 # Comprend les libellés anglais et français de pacman, yay et paru.
 condense_info() {
-  local installed="$1"
-  awk -v installed="$installed" '
+  local installed="$1" width=0 color=0
+  # Dans fzf, FZF_PREVIEW_COLUMNS donne la largeur du volet : on replie les
+  # valeurs nous-mêmes pour que les lignes suivantes restent sous la valeur.
+  if [[ "${FZF_PREVIEW_COLUMNS:-}" =~ ^[0-9]+$ ]]; then
+    width=$((FZF_PREVIEW_COLUMNS - 1))
+    [[ -n "${NO_COLOR:-}" ]] || color=1
+  fi
+  awk -v installed="$installed" -v W="$width" -v color="$color" '
     function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
     function none(v) { v = tolower(v); return v == "" || v == "--" || v == "none" || v == "aucun" || v == "aucune" || v == "no" || v == "non" }
     function optn(v) { if (none(v)) return 0; return index(v, ": ") > 0 ? 1 : nwords(v) }
     function nwords(v,   n, a) { if (none(v)) return 0; n = split(v, a, /[ \t]+/); return n }
-    function show(label, v) { if (v != "") printf "%s : %s\n", label, v }
+    function emit(label, text) {
+      if (color == 1) printf "\033[1;34m%s\033[0m : %s\n", label, text
+      else printf "%s : %s\n", label, text
+    }
+    function show(label, v,   w, line, n, words, i, wd, first, ind) {
+      if (v == "") return
+      w = W - 14
+      if (W <= 0 || w < 12) { emit(label, v); return }
+      ind = sprintf("%14s", "")
+      n = split(v, words, / +/)
+      line = ""; first = 1
+      for (i = 1; i <= n; i++) {
+        wd = words[i]
+        if (wd == "") continue
+        while (length(wd) > w) {
+          if (line != "") { if (first) { emit(label, line); first = 0 } else print ind line; line = "" }
+          if (first) { emit(label, substr(wd, 1, w)); first = 0 } else print ind substr(wd, 1, w)
+          wd = substr(wd, w + 1)
+        }
+        if (line == "") line = wd
+        else if (length(line) + 1 + length(wd) <= w) line = line " " wd
+        else {
+          if (first) { emit(label, line); first = 0 } else print ind line
+          line = wd
+        }
+      }
+      if (line != "") { if (first) emit(label, line); else print ind line }
+    }
     /^[^ \t][^:]*[ \t]:( |$)/ {
       i = index($0, " :")
       key = tolower(trim(substr($0, 1, i)))
@@ -1049,7 +1199,17 @@ self_quoted() {
   printf '%q' "$(readlink -f -- "$0")"
 }
 
-fzf_header() {
+# Libellé de l'action pour les raccourcis (Entrée …).
+fzf_action_word() {
+  if [[ "$MODE" == "remove" ]]; then
+    printf 'retire'
+  else
+    printf 'installe'
+  fi
+}
+
+# Contexte : source, nombre de paquets, âge de la liste.
+fzf_context() {
   local age_label action_label
   age_label=$(format_age "$CACHE_AGE")
   if [[ "$MODE" == "remove" ]]; then
@@ -1058,13 +1218,11 @@ fzf_header() {
       aur) action_label="retrait · AUR" ;;
       *) action_label="retrait" ;;
     esac
-    printf 'packfind · %s · %s paquets explicites\nTab sélectionne · Entrée retire (pacman -Rns) · Échap annule · ? aperçu · ctrl-r rafraîchit' \
-      "$action_label" "$VIEW_COUNT"
+    printf '%s · %s paquets explicites' "$action_label" "$VIEW_COUNT"
     return 0
   fi
   if [[ "$MODE" == "pacman" ]]; then
-    printf 'packfind · dépôts officiels · pacman · %s paquets · liste %s\nTab sélectionne · Entrée installe (pacman -S) · Échap annule · ? aperçu · ctrl-r rafraîchit' \
-      "$VIEW_COUNT" "$age_label"
+    printf 'dépôts officiels · pacman · %s paquets · liste %s' "$VIEW_COUNT" "$age_label"
     return 0
   fi
   if [[ "$MODE" == "all" ]]; then
@@ -1072,20 +1230,65 @@ fzf_header() {
   else
     action_label="AUR"
   fi
-  printf 'packfind · %s · %s · %s paquets · liste %s\nTab sélectionne · Entrée installe · Échap annule · ? aperçu · alt-b PKGBUILD · ctrl-r rafraîchit' \
-    "$action_label" "$HELPER_NAME" "$VIEW_COUNT" "$age_label"
+  printf '%s · %s · %s paquets · liste %s' "$action_label" "$HELPER_NAME" "$VIEW_COUNT" "$age_label"
+}
+
+# Ancien en-tête sur deux lignes (fzf trop ancien pour les cadres séparés).
+fzf_header() {
+  local keys
+  if [[ "$MODE" == "remove" ]]; then
+    keys='Tab sélectionne · Entrée retire (pacman -Rns) · Échap annule · ? aperçu · ctrl-r rafraîchit'
+  elif [[ "$MODE" == "pacman" ]]; then
+    keys='Tab sélectionne · Entrée installe (pacman -S) · Échap annule · ? aperçu · ctrl-r rafraîchit'
+  else
+    keys='Tab sélectionne · Entrée installe · Échap annule · ? aperçu · alt-b PKGBUILD · ctrl-r rafraîchit'
+  fi
+  printf 'packfind · %s\n%s' "$(fzf_context)" "$keys"
+}
+
+# Titre du volet liste, façon btop : ┤¹titre├ puis les raccourcis dans la bordure.
+fzf_list_label() {
+  printf '┤¹paquets├─ ↑↓ choisir ─ Tab marque ─ ↵ %s ─ ^r actualise ' "$(fzf_action_word)"
+}
+
+fzf_input_label() {
+  printf '┤³recherche├─ Échap quitte '
+}
+
+fzf_header_label() {
+  printf '┤packfind├'
 }
 
 fzf_preview_label() {
   if [[ "$MODE" == "remove" || "$MODE" == "pacman" ]]; then
-    printf '? masque · alt-j/k défile'
+    printf '┤²infos├─ ? masque ─ alt-j/k défile '
   else
-    printf '? masque · alt-b PKGBUILD · alt-B fiche'
+    printf '┤²infos├─ ? masque ─ alt-b PKGBUILD ─ alt-B fiche '
   fi
 }
 
+# Teste si fzf annonce une option dans son aide (--gutter, --wrap-sign…).
+FZF_HELP=""
+fzf_has() {
+  if [[ -z "$FZF_HELP" ]]; then
+    FZF_HELP=$(fzf --help 2>&1 || true)
+  fi
+  [[ "$FZF_HELP" == *"$1"* ]]
+}
+
+# Version de fzf en nombre : 0.60 → 6000, 0.75.0 → 7500, inconnue → 0.
+fzf_version_num() {
+  local v a b c
+  v=$(fzf --version 2>/dev/null || true)
+  v=${v%% *}
+  IFS=. read -r a b c <<<"$v"
+  [[ "$a" =~ ^[0-9]+$ && "$b" =~ ^[0-9]+$ ]] || { printf '0\n'; return 0; }
+  [[ "$c" =~ ^[0-9]+$ ]] || c=0
+  printf '%s\n' $((a * 10000 + b * 100 + c))
+}
+
 run_fzf() {
-  local self preview prompt theme reload selection rc
+  local self preview prompt theme reload selection rc fzfv rows_file
   require_fzf
   if [[ ! -r /dev/tty || ! -w /dev/tty ]]; then
     die "Pas de terminal pour fzf. Utilisez --list, --preview, ou --dry-run --select."
@@ -1095,53 +1298,92 @@ run_fzf() {
     prompt='retirer > '
     theme=remove
     preview="${self} --remove --preview {1}"
-    reload="${self} --remove --list"
+    reload="${self} --remove --list --rows 2>/dev/null"
     case "${SOURCE:-}" in
       pacman)
         preview="${self} --remove --pacman --preview {1}"
-        reload="${self} --remove --pacman --list"
+        reload="${self} --remove --pacman --list --rows 2>/dev/null"
         ;;
       aur)
         preview="${self} --remove --aur --preview {1}"
-        reload="${self} --remove --aur --list"
+        reload="${self} --remove --aur --list --rows 2>/dev/null"
         ;;
     esac
   elif [[ "$MODE" == "all" ]]; then
     prompt='paquets > '
     theme=normal
     preview="${self} --all --preview {1}"
-    reload="${self} --all --list --refresh"
+    reload="${self} --all --list --rows --refresh 2>/dev/null"
   elif [[ "$MODE" == "pacman" ]]; then
     prompt='pacman > '
     theme=normal
     preview="${self} --pacman --preview {1}"
-    reload="${self} --pacman --list --refresh"
+    reload="${self} --pacman --list --rows --refresh 2>/dev/null"
   else
     prompt='AUR > '
     theme=normal
     preview="${self} --aur --preview {1}"
-    reload="${self} --aur --list --refresh"
+    reload="${self} --aur --list --rows --refresh 2>/dev/null"
   fi
 
+  fzfv=$(fzf_version_num)
   local -a args=(
     --multi
     --ansi
     --height=100%
     --prompt "$prompt"
-    --header "$(fzf_header)"
-    --preview-label "$(fzf_preview_label)"
-    --preview-label-pos=bottom
+    --delimiter $'\t'
+    --with-nth 2
+    --header-lines 1
+    --info=inline-right
     --preview-window "$PREVIEW_WINDOW"
     --preview "$preview"
     --bind '?:toggle-preview,alt-p:toggle-preview'
     --bind 'alt-d:preview-half-page-down,alt-u:preview-half-page-up'
     --bind 'alt-k:preview-up,alt-j:preview-down'
     --bind "ctrl-r:reload:${reload}"
-    --border=rounded
-    --border-label ' packfind '
-    --border-label-pos=3
     --color "$(fzf_theme "$theme")"
   )
+  if ((fzfv >= FZF_BOXED_MIN)); then
+    # fzf 0.58+ : chaque volet a son cadre, titre et raccourcis dans la
+    # bordure, comme btop. Liste en haut, recherche et contexte au-dessus.
+    args+=(
+      --layout=reverse
+      --header-first
+      --header "$(fzf_context)"
+      --header-border=rounded
+      --header-label "$(fzf_header_label)"
+      --header-label-pos=3
+      --input-border=rounded
+      --input-label "$(fzf_input_label)"
+      --input-label-pos=3
+      --list-border=rounded
+      --list-label "$(fzf_list_label)"
+      --list-label-pos=3
+      --preview-label "$(fzf_preview_label)"
+      --preview-label-pos=3
+      --pointer ' '
+      --marker '✓ '
+      --scrollbar '┃'
+    )
+    fzf_has '--highlight-line' && args+=(--highlight-line)
+    fzf_has '--gutter' && args+=(--gutter ' ')
+    fzf_has '--wrap-sign' && args+=(--wrap-sign '')
+    if ((fzfv >= FZF_INLINE_MIN)); then
+      # fzf 0.72+ : la ligne d'en-tête des colonnes entre dans le cadre de la liste.
+      args+=(--header-lines-border=inline)
+    fi
+  else
+    # fzf plus ancien : cadre unique et en-tête sur deux lignes.
+    args+=(
+      --border=rounded
+      --border-label '┤packfind├'
+      --border-label-pos=3
+      --header "$(fzf_header)"
+      --preview-label "$(fzf_preview_label)"
+      --preview-label-pos=bottom
+    )
+  fi
   if [[ -n "${NO_COLOR:-}" ]]; then
     args+=(--no-color)
   fi
@@ -1165,8 +1407,11 @@ run_fzf() {
     args+=(--query "$QUERY")
   fi
 
+  rows_file=$(mktemp)
+  TEMP_FILES+=("$rows_file")
+  format_rows <"$VIEW_FILE" >"$rows_file"
   set +e
-  selection=$(fzf "${args[@]}" <"$VIEW_FILE")
+  selection=$(fzf "${args[@]}" <"$rows_file")
   rc=$?
   set -e
   if ((rc != 0)) || [[ -z "$selection" ]]; then
@@ -1176,20 +1421,31 @@ run_fzf() {
 }
 
 run_list_action() {
-  local rc
+  local rc filtered
   prepare_view
   if [[ -n "$QUERY" ]]; then
     require_fzf
+    filtered=$(mktemp)
+    TEMP_FILES+=("$filtered")
     set +e
-    fzf --filter "$QUERY" <"$VIEW_FILE"
+    fzf --filter "$QUERY" <"$VIEW_FILE" >"$filtered"
     rc=$?
     set -e
     if ((rc > 1)); then
       exit "$rc"
     fi
+    if ((ROWS)); then
+      format_rows <"$filtered"
+    else
+      cat -- "$filtered"
+    fi
     return 0
   fi
-  cat -- "$VIEW_FILE"
+  if ((ROWS)); then
+    format_rows <"$VIEW_FILE"
+  else
+    cat -- "$VIEW_FILE"
+  fi
 }
 
 want_source_menu() {
@@ -1210,22 +1466,40 @@ pick_source() {
   if ! helper_present; then
     aur_line="AUR (yay/paru)  — yay/paru introuvable"
   fi
-  header=$'packfind · choisir la source\n↑↓ choisir · Entrée valide · Échap quitte'
+  header=$'↑↓ choisir · Entrée valide · Échap quitte'
   set +e
-  local cols margin
+  local cols margin fzfv
+  fzfv=$(fzf_version_num)
   local -a menu_args=(
     --prompt 'source > '
-    --header "$header"
     --height=~12
     --reverse
     --cycle
     --info=hidden
-    --pointer '▶'
-    --border=rounded
-    --border-label ' packfind '
-    --padding '1,2'
+    --pointer ' '
     --color "$(fzf_theme menu)"
   )
+  if ((fzfv >= FZF_BOXED_MIN)); then
+    # Même cadre que le sélecteur : recherche et liste dans deux boîtes.
+    menu_args+=(
+      --input-border=rounded
+      --input-label '┤packfind├─ choisir la source '
+      --input-label-pos=3
+      --list-border=rounded
+      --list-label '┤¹source├─ ↑↓ choisir ─ ↵ valide ─ Échap quitte '
+      --list-label-pos=3
+    )
+    fzf_has '--highlight-line' && menu_args+=(--highlight-line)
+    fzf_has '--gutter' && menu_args+=(--gutter ' ')
+  else
+    menu_args+=(
+      --header "$header"
+      --border=rounded
+      --border-label '┤packfind├─ choisir la source '
+      --border-label-pos=3
+      --padding '1,2'
+    )
+  fi
   cols=$(terminal_cols)
   margin=$(((cols - 56) / 2))
   if ((margin > 0)); then
@@ -1336,6 +1610,9 @@ parse_args() {
         ;;
       -l | --list)
         ACTION="list"
+        ;;
+      --rows)
+        ROWS=1
         ;;
       --select)
         shift

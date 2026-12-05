@@ -1,8 +1,3 @@
-<img width="634" height="444" alt="image" src="https://github.com/user-attachments/assets/083f7bdb-1a6b-4dc0-89b7-f9875d7f0e98" />
-
-<img width="1226" height="849" alt="image" src="https://github.com/user-attachments/assets/aa908869-0390-471f-bba6-a7cbbfe98f2e" />
-
-
 # packfind
 
 `packfind` ouvre un sélecteur [fzf](https://github.com/junegunn/fzf) sur les paquets des dépôts officiels ou de l’AUR, montre la fiche du paquet sous le curseur, et installe la sélection. Les paquets officiels passent par `pacman` ; l’AUR passe par `yay` ou `paru`. Le geste est celui d’Omarchy : `omarchy-pkg-aur-install`, `omarchy-pkg-install` et `omarchy-pkg-remove`.
@@ -16,7 +11,7 @@ Arch Linux ou un dérivé (EndeavourOS, CachyOS, Manjaro, …). Le noyau n’a p
 | Outil | Rôle |
 | --- | --- |
 | `pacman` | base du système, liste des paquets installés, retrait |
-| `fzf` 0.42 ou plus récent | sélecteur |
+| `fzf` 0.42 ou plus récent | sélecteur (cadres séparés dès 0.58, voir « Habillage ») |
 | `yay` ou `paru` | lecture de l’AUR et installation AUR (pas nécessaire en mode `--pacman`) |
 | `sudo` | installation et retrait |
 | `bash` 4.4 ou plus | le script |
@@ -137,14 +132,38 @@ Un `sudo` est demandé une fois, puis son horodatage est prolongé le temps d’
 
 ## Habillage
 
-L’interface suit l’écran de fin d’installation d’Omarchy, avec la palette Tokyo Night :
+L’interface s’inspire du moniteur d’activité `btop` : chaque volet a son propre cadre arrondi, avec son titre incrusté dans la bordure et les raccourcis à côté.
 
-- un grand bandeau `PACKFIND` en pixels (blocs pleins `█`, demi-blocs `▀` `▄` pour les gouttes violettes du bas), centré dans le terminal, avec un dégradé vertical lavande (`#c5c9f5`) → bleu ciel (`#7dcfff`) → indigo (`#7aa2f7`) ;
-- une ligne d’état centrée en bleu clair, puis l’animation de chargement, centrée elle aussi ;
-- le menu de source : l’entrée choisie est surlignée comme un bouton vert (`#9ece6a`, texte sombre) ;
-- un thème fzf assorti : texte et correspondances en bleu clair, curseur vert, marques violettes, bordures indigo, invite lavande (le retrait reste en rouge `#f7768e`).
+```
+╭─┤packfind├─────────────────────────────────╮ ╭─┤²infos├─ ? masque ─ alt-j/k ──╮
+│ dépôts officiels · pacman · 16264 paquets  │ │ Nom         : fzf              │
+╰────────────────────────────────────────────╯ │ Version     : 0.60.0-1         │
+╭─┤³recherche├─ Échap quitte ────────────────╮ │ Source      : extra            │
+│ pacman > fir                       3/16264 │ │ Description : Command-line     │
+╰────────────────────────────────────────────╯ │               fuzzy finder     │
+╭─┤¹paquets├─ ↑↓ choisir ─ Tab marque ─ ↵ ───╮ │ Installé    : oui (0.60.0-1)   │
+│ Paquet:               Dépôt:   État:       │ ╰────────────────────────────────╯
+├────────────────────────────────────────────┤
+│ firefox               extra                │
+│ fzf                   extra    ✓ installé  │
+│ neovim                extra                │
+╰────────────────────────────────────────────╯
+```
 
-Le bandeau s’adapte au terminal : 76 colonnes ou plus pour le grand format, 38 colonnes ou plus pour une version en demi-blocs, sinon un simple titre. Couleur 24 bits si `COLORTERM` vaut `truecolor` ou `24bit`, sinon 256 couleurs, sinon 16 couleurs. Avec `NO_COLOR`, le bandeau reste en blocs sans couleur et fzf passe en `--no-color`. Le fond du terminal n’est pas modifié ; pour retrouver le fond marine `#1a1b26` de la photo, utilisez un thème de terminal Tokyo Night.
+- **Colonnes alignées** : `Paquet:`, `Dépôt:`, `État:`, avec une ligne d’en-tête. La recherche porte sur ces colonnes (« extra firefox », « installé »…). `packfind --list --rows` imprime le même tableau (le jeton `dépôt/nom` reste le champ 1, séparé par une tabulation). Sans `--rows`, `--list` garde son format brut, utilisable dans un script.
+- **Barre de sélection pleine largeur** en vidéo inverse, lisible sur tout fond.
+- **Aperçu replié à la largeur du volet** : les lignes suivantes s’alignent sous la valeur, sans marque `↳`.
+- **Couleurs du terminal** : le sélecteur n’utilise que les couleurs ANSI du terminal (bleu, magenta, vert, rouge) et le fond/texte par défaut, jamais de RVB. Il suit donc le thème en cours d’Omarchy, clair ou sombre. Le retrait passe les cadres en rouge. Le menu de source garde son bouton vert.
+- **Bandeau** `PACKFIND` en pixels (blocs pleins `█`, demi-blocs `▀` pour les gouttes violettes), centré, avec un dégradé vertical. Thème sombre : lavande `#c5c9f5` → bleu ciel `#7dcfff` → indigo `#7aa2f7`. Thème clair : mêmes teintes assombries (violet `#7846c8`, bleu `#0070b4`, indigo `#1e3e96`) pour rester lisibles sur un fond crème. Le thème est choisi par `PACKFIND_THEME` (`light` ou `dark`), sinon par `COLORFGBG`, sinon en interrogeant le terminal (séquence OSC 11, réponse en 0,3 s au plus), sinon sombre.
+- **Bandeau adaptatif** : 76 colonnes ou plus pour le grand format, 38 colonnes ou plus pour une version en demi-blocs, sinon un simple titre. Couleur 24 bits si `COLORTERM` vaut `truecolor` ou `24bit`, sinon 256 couleurs, sinon 16 couleurs. Avec `NO_COLOR`, tout est sans couleur (`--no-color` pour fzf).
+
+Selon la version de fzf, l’interface s’adapte :
+
+| fzf | Disposition |
+| --- | --- |
+| 0.72 ou plus | cadres séparés ; la ligne d’en-tête des colonnes est dans le cadre de la liste |
+| 0.58 à 0.71 | cadres séparés ; la ligne d’en-tête des colonnes est sous le contexte |
+| plus ancien | un seul cadre `packfind` et l’en-tête sur deux lignes |
 
 ## Raccourcis
 
@@ -197,6 +216,7 @@ Dépendances : 13 (+3 optionnelles)
 | `--preview PAQUET` | imprimer la fiche |
 | `--pkgbuild PAQUET` | imprimer le PKGBUILD AUR |
 | `--no-banner` | sans bandeau ni animation au lancement |
+| `--rows` | avec `--list` : colonnes alignées et ligne d’en-tête (format du sélecteur) |
 | `-h`, `--help` | aide |
 | `--version` | version |
 
@@ -211,6 +231,7 @@ Dépendances : 13 (+3 optionnelles)
 | `PACKFIND_PREVIEW_FULL` | fiche complète (sortie brute de pacman/yay/paru) s’il est non vide |
 | `NO_COLOR` | pas de couleur (marque `installé`, bandeau, animation, thème fzf) |
 | `COLORTERM` | `truecolor` ou `24bit` : dégradé 24 bits ; sinon repli en 256 couleurs |
+| `PACKFIND_THEME` | `light` ou `dark` : force le thème du bandeau (sinon `COLORFGBG`, puis détection du fond du terminal) |
 
 ## Vérifier l’installation
 

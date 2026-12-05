@@ -263,7 +263,11 @@ EOF
 #!/bin/bash
 set -euo pipefail
 if [[ "${1:-}" == "--version" ]]; then
-  printf '0.60.0 (test)\n'
+  printf '%s (test)\n' "${PACKFIND_FZF_VERSION:-0.75.0}"
+  exit 0
+fi
+if [[ "${1:-}" == "--help" ]]; then
+  printf '    --highlight-line\n    --gutter=CHAR\n    --wrap-sign=STR\n'
   exit 0
 fi
 if [[ "${1:-}" == "--filter" ]]; then
@@ -494,7 +498,8 @@ test_dry_run_and_fzf_args() {
   assert_contains "$args" "--preview" "fzf reçoit un aperçu"
   assert_contains "$args" "alt-b:change-preview\\(" "alt-b ouvre le PKGBUILD"
   assert_contains "$args" "ctrl-r:reload:" "ctrl-r rafraîchit"
-  assert_contains "$args" "pointer:#9ece6a" "l'installation est en vert (Tokyo Night)"
+  assert_contains "$args" "border:blue" "bordures en bleu ANSI (suit le thème du terminal)"
+  assert_not_contains "$args" "#" "aucune couleur RVB codée en dur dans fzf"
   assert_contains "$args" "--height=100%" "le sélecteur prend le terminal"
   unset PACKFIND_PICK
 
@@ -525,7 +530,7 @@ test_dry_run_and_fzf_args() {
   export PACKFIND_PICK
   out=$(stdout_of "$packfind" --remove --dry-run)
   args=$(cat "$PACKFIND_FZF_LOG")
-  assert_contains "$args" "pointer:#f7768e" "le retrait est en rouge"
+  assert_contains "$args" "border:red" "le retrait est en rouge ANSI"
   assert_contains "$args" "--remove" "l'aperçu retrait passe par pacman"
   assert_contains "$args" "--preview" "l'aperçu retrait a une commande d'aperçu"
   assert_not_contains "$args" "alt-b:change-preview\\(" "le retrait n'ouvre pas de PKGBUILD"
@@ -651,6 +656,13 @@ env.pop("NO_COLOR", None)
 env.pop("COLORTERM", None)
 env.pop("PACKFIND_NO_BANNER", None)
 env.pop("AURFIND_NO_BANNER", None)
+env.pop("COLORFGBG", None)
+env.pop("PACKFIND_THEME", None)
+if os.environ.get("PTY_THEME"):
+    env["PACKFIND_THEME"] = os.environ["PTY_THEME"]
+if os.environ.get("PTY_COLORFGBG"):
+    env["COLORFGBG"] = os.environ["PTY_COLORFGBG"]
+osc = os.environ.get("PTY_OSC", "")
 if os.environ.get("PTY_COLORTERM"):
     env["COLORTERM"] = os.environ["PTY_COLORTERM"]
 if os.environ.get("PTY_NO_COLOR"):
@@ -669,6 +681,7 @@ except Exception:
     pass
 
 data = bytearray()
+answered = False
 deadline = time.time() + 8
 while time.time() < deadline:
     r, _, _ = select.select([fd], [], [], 0.1)
@@ -680,6 +693,10 @@ while time.time() < deadline:
         if not chunk:
             break
         data.extend(chunk)
+        if osc and b"\x1b]11;?" in data and not answered:
+            answered = True
+            rgb = "fdfd/fbfb/e9e9" if osc == "light" else "1a1a/1b1b/2626"
+            os.write(fd, ("\x1b]11;rgb:" + rgb + "\x1b\\").encode())
     else:
         try:
             os.waitpid(pid, os.WNOHANG)
@@ -704,11 +721,14 @@ except ChildProcessError:
     pass
 sys.stdout.buffer.write(data)
 PY
-  local cfg cols colorterm nocolor alias
-  # configuration : colonnes, COLORTERM, NO_COLOR, alias AURFIND_NO_BANNER
-  for cfg in "100|truecolor||" "100|||" "60|||" "100||1|" "100|truecolor||1"; do
-    IFS='|' read -r cols colorterm nocolor alias <<<"$cfg"
+  local cfg cols colorterm nocolor alias theme fgbg osc
+  # configuration : colonnes, COLORTERM, NO_COLOR, alias AURFIND_NO_BANNER,
+  # PACKFIND_THEME, COLORFGBG, réponse OSC 11 du terminal
+  for cfg in "100|truecolor||||||" "100||||||" "60||||||" "100||1||||" "100|truecolor||1|||" \
+    "100|truecolor|||light||" "100|truecolor||||0;15|" "100|truecolor|||||light" "100|truecolor|||||dark"; do
+    IFS='|' read -r cols colorterm nocolor alias theme fgbg osc <<<"$cfg"
     PTY_COLS=$cols PTY_COLORTERM=$colorterm PTY_NO_COLOR=$nocolor PTY_ALIAS=$alias \
+      PTY_THEME=$theme PTY_COLORFGBG=$fgbg PTY_OSC=$osc \
       PACKFIND_BIN=$packfind PACKFIND_PATH="$sandbox/bin:$PATH" \
       python3 "$script" >"$captured" || fail "le test PTY du bandeau a échoué ($cfg)"
     if [[ -n "$alias" ]]; then
@@ -733,8 +753,14 @@ PY
       grep -q '▀' "$captured" || fail "le bandeau moyen en demi-blocs doit apparaître ($cfg)"
       if grep -q '████████' "$captured"; then fail "pas de grand bandeau sur 60 colonnes"; fi
     fi
-    if [[ "$colorterm" == "truecolor" ]]; then
-      grep -q -F $'\033[38;2;197;201;245m' "$captured" || fail "dégradé truecolor : lavande en haut"
+    if [[ "$colorterm" == "truecolor" && ( "$theme" == "light" || "$fgbg" == "0;15" || "$osc" == "light" ) ]]; then
+      # Thème clair : dégradé assombri, lisible sur fond crème.
+      grep -q -F $'\033[38;2;120;70;200m' "$captured" || fail "thème clair : violet profond en haut ($cfg)"
+      grep -q -F $'\033[38;2;30;62;150m' "$captured" || fail "thème clair : indigo foncé en bas ($cfg)"
+      grep -q -F $'\033[38;2;170;40;190m' "$captured" || fail "thème clair : gouttes violet vif ($cfg)"
+      if grep -q -F $'\033[38;2;197;201;245m' "$captured"; then fail "thème clair : pas de lavande pâle ($cfg)"; fi
+    elif [[ "$colorterm" == "truecolor" ]]; then
+      grep -q -F $'\033[38;2;197;201;245m' "$captured" || fail "dégradé truecolor : lavande en haut ($cfg)"
       grep -q -F $'\033[38;2;122;162;247m' "$captured" || fail "dégradé truecolor : indigo en bas"
       grep -q -F $'\033[38;2;187;154;247m' "$captured" || fail "gouttes violettes truecolor"
       grep -q -F $'\033[38;2;125;207;255m' "$captured" || fail "texte bleu clair truecolor"
@@ -932,7 +958,7 @@ test_pacman_and_aur_flags() {
   args=$(cat "$PACKFIND_FZF_LOG")
   assert_contains "$args" "--preview" "le sélecteur pacman a un aperçu"
   assert_contains "$args" "--pacman" "l'aperçu pacman passe --pacman"
-  assert_contains "$args" "pointer:#9ece6a" "l'installation pacman est en vert"
+  assert_contains "$args" "border:blue" "pacman : bordures en bleu ANSI"
   assert_not_contains "$args" "alt-b:change-preview\\(" "pas de PKGBUILD en mode pacman"
   unset PACKFIND_PICK
 }
@@ -1102,6 +1128,101 @@ EOF
   expect "$exp" || fail "le sélecteur fzf réel n'a pas installé beta en dry-run"
 }
 
+test_rows_alignment() {
+  setup
+  local out file
+  file=$sandbox/rows.txt
+  NO_COLOR=1 stdout_of "$packfind" --pacman --list --rows >"$file"
+  out=$(cat "$file")
+  [[ $(head -n 1 "$file" | cut -f1) == "-" ]] || fail "la première ligne de --rows est l'en-tête"
+  assert_contains "$(head -n 1 "$file")" "Paquet:" "en-tête : colonne Paquet"
+  assert_contains "$(head -n 1 "$file")" "Dépôt:" "en-tête : colonne Dépôt"
+  assert_contains "$(head -n 1 "$file")" "État:" "en-tête : colonne État"
+  assert_contains "$out" $'core/filesystem\tfilesystem' "le jeton repo/nom reste le champ 1"
+  assert_contains "$out" "✓ installé" "la marque installé reste dans l'affichage"
+  [[ $(awk -F'\t' 'NF != 2 { bad = 1 } END { print bad + 0 }' "$file") == 0 ]] || fail "chaque ligne a exactement 2 champs"
+  if ! command -v python3 >/dev/null 2>&1; then
+    printf 'python3 absent, alignement des colonnes ignoré\n'
+    return 0
+  fi
+  python3 - "$file" <<'PY' || fail "les colonnes ne sont pas alignées"
+import sys
+rows = [l.rstrip("\n").split("\t")[1] for l in open(sys.argv[1], encoding="utf-8")]
+head, body = rows[0], rows[1:]
+assert head.index("Dépôt:") > 0
+repo_col = head.index("Dépôt:")
+state_col = head.index("État:")
+for r in body:
+    assert r[:repo_col].strip() and r[repo_col:repo_col + 5].strip() in ("core", "extra", "core ", "extra"), r
+    if "✓" in r:
+        assert r.index("✓") == state_col, (r, state_col)
+PY
+  # Mode retrait : seulement la colonne Paquet.
+  NO_COLOR=1 stdout_of "$packfind" --remove --pacman --list --rows >"$file"
+  assert_not_contains "$(head -n 1 "$file")" "Dépôt:" "retrait : pas de colonne Dépôt"
+  assert_not_contains "$(head -n 1 "$file")" "État:" "retrait : pas de colonne État"
+  # Une requête filtre aussi les lignes en colonnes.
+  out=$(NO_COLOR=1 stdout_of "$packfind" --pacman --list --rows vim)
+  assert_contains "$out" "vim" "--rows avec requête"
+  assert_not_contains "$out" "filesystem" "--rows avec requête filtre"
+}
+
+test_preview_fold() {
+  setup
+  local out
+  out=$(FZF_PREVIEW_COLUMNS=40 NO_COLOR=1 stdout_of "$packfind" --pacman --preview extra/bash)
+  assert_not_contains "$out" "↳" "pas de marque ↳ dans la fiche"
+  assert_contains "$out" $'Description : The GNU Bourne Again\n              shell' "retour à la ligne sous la colonne des valeurs"
+  [[ $(awk 'length($0) > 39 { bad = 1 } END { print bad + 0 }' <<<"$out") == 0 ]] || fail "aucune ligne n'est plus large que le volet"
+  out=$(FZF_PREVIEW_COLUMNS=60 stdout_of "$packfind" --pacman --preview extra/bash)
+  assert_contains "$out" $'\033[1;34mNom        \033[0m : bash' "libellés en bleu dans fzf"
+  out=$(FZF_PREVIEW_COLUMNS=60 NO_COLOR=1 stdout_of "$packfind" --pacman --preview extra/bash)
+  assert_not_contains "$out" $'\033' "NO_COLOR : fiche sans couleur"
+  out=$(stdout_of "$packfind" --pacman --preview extra/bash)
+  assert_contains "$out" "Description : The GNU Bourne Again shell" "hors fzf : une seule ligne"
+}
+
+test_fzf_tiers() {
+  setup
+  local args
+  PACKFIND_PICK=$'vim\tx'
+  export PACKFIND_PICK
+  : >"$PACKFIND_FZF_LOG"
+  PACKFIND_FZF_VERSION=0.75.0 stdout_of "$packfind" --pacman --dry-run >/dev/null
+  args=$(cat "$PACKFIND_FZF_LOG")
+  assert_contains "$args" "--list-border=rounded" "fzf 0.75 : cadre de liste"
+  assert_contains "$args" "--input-border=rounded" "fzf 0.75 : cadre de recherche"
+  assert_contains "$args" "--header-border=rounded" "fzf 0.75 : cadre d'en-tête"
+  assert_contains "$args" "--header-lines-border=inline" "fzf 0.75 : en-tête des colonnes dans le cadre"
+  assert_contains "$args" "--layout=reverse" "fzf 0.75 : liste de haut en bas"
+  assert_contains "$args" "--highlight-line" "fzf 0.75 : barre pleine largeur"
+  assert_contains "$args" "--header-lines 1" "ligne d'en-tête des colonnes"
+  assert_contains "$args" "--with-nth 2" "seul l'affichage en colonnes est montré"
+  assert_contains "$args" "paquets├" "titre ¹paquets dans la bordure"
+  assert_contains "$args" "infos├" "titre ²infos dans la bordure"
+  assert_contains "$args" "recherche├" "titre ³recherche dans la bordure"
+  assert_contains "$args" "--rows" "ctrl-r recharge les colonnes"
+  : >"$PACKFIND_FZF_LOG"
+  PACKFIND_FZF_VERSION=0.60 stdout_of "$packfind" --pacman --dry-run >/dev/null
+  args=$(cat "$PACKFIND_FZF_LOG")
+  assert_contains "$args" "--list-border=rounded" "fzf 0.60 : cadres séparés"
+  assert_not_contains "$args" "header-lines-border" "fzf 0.60 : pas de cadre inline"
+  : >"$PACKFIND_FZF_LOG"
+  PACKFIND_FZF_VERSION=0.50.0 stdout_of "$packfind" --pacman --dry-run >/dev/null
+  args=$(cat "$PACKFIND_FZF_LOG")
+  assert_contains "$args" "--border=rounded" "fzf 0.50 : cadre unique"
+  assert_not_contains "$args" "list-border" "fzf 0.50 : pas de cadres séparés"
+  assert_contains "$args" "Tab" "fzf 0.50 : raccourcis dans l'en-tête"
+  assert_not_contains "$args" "--layout=reverse" "fzf 0.50 : disposition d'origine"
+  : >"$PACKFIND_FZF_LOG"
+  PACKFIND_FZF_VERSION=inconnue stdout_of "$packfind" --pacman --dry-run >/dev/null
+  assert_not_contains "$(cat "$PACKFIND_FZF_LOG")" "list-border" "version illisible : repli prudent"
+  : >"$PACKFIND_FZF_LOG"
+  NO_COLOR=1 stdout_of "$packfind" --pacman --dry-run >/dev/null
+  assert_contains "$(cat "$PACKFIND_FZF_LOG")" "--no-color" "NO_COLOR passe --no-color à fzf"
+  unset PACKFIND_PICK
+}
+
 test_help_and_version
 test_missing_helper
 test_missing_fzf_and_pacman
@@ -1119,6 +1240,9 @@ test_banner_spinner_pty
 test_spinner_ctrl_c_pty
 test_pacman_and_aur_flags
 test_source_menu_pty
+test_rows_alignment
+test_preview_fold
+test_fzf_tiers
 test_condense_french_yay
 test_pty
 
