@@ -1,3 +1,6 @@
+<img width="634" height="444" alt="image" src="https://github.com/user-attachments/assets/083f7bdb-1a6b-4dc0-89b7-f9875d7f0e98" />
+
+
 # packfind
 
 `packfind` ouvre un sélecteur [fzf](https://github.com/junegunn/fzf) sur les paquets des dépôts officiels ou de l’AUR, montre la fiche du paquet sous le curseur, et installe la sélection. Les paquets officiels passent par `pacman` ; l’AUR passe par `yay` ou `paru`. Le geste est celui d’Omarchy : `omarchy-pkg-aur-install`, `omarchy-pkg-install` et `omarchy-pkg-remove`.
