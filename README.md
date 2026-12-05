@@ -102,7 +102,7 @@ Applications (Flatpak)
 source >
 ```
 
-Échap quitte sans rien installer. Si `yay` et `paru` sont absents, la ligne AUR le signale ; la choisir affiche alors une indication d’installation. Il en va de même pour la ligne Flatpak quand `flatpak` manque. Une requête initiale (`packfind firefox`) reste transmise au sélecteur après le menu.
+Échap quitte sans rien installer. Si `yay` et `paru` sont absents, la ligne AUR le signale ; la choisir affiche alors une indication d’installation. Si `flatpak` manque, la ligne Flatpak reste sélectionnable, avec la mention « flatpak absent, installation proposée » : la choisir propose d’installer Flatpak, puis d’ajouter Flathub. Une requête initiale (`packfind firefox`) reste transmise au sélecteur après le menu.
 
 Le menu est omis avec `--pacman`, `--aur`, `--flatpak`, `--all`, `--select`, `--list`, `--preview`, `--pkgbuild`, ou quand la sortie n’est pas un terminal. Dans ces cas, sans option de source, le comportement reste celui de l’AUR (comme avant).
 
@@ -170,16 +170,30 @@ packfind --remove --flatpak          # applications Flatpak installées
 - **Retrait** : `flatpak uninstall -y IDENTIFIANT…`, sur toutes les installations.
 - **Hors `--all`** : Flatpak ne se combine pas avec `--all`, `--pacman` ni `--aur`.
 
-Si `flatpak` ou le dépôt Flathub manque, `packfind` s’arrête avec un message clair au lieu de planter :
+Si `flatpak` ou le dépôt Flathub manque, `packfind` propose de l’installer, dans un terminal :
+
+```
+packfind: Flatpak n'est pas installé. L'installer maintenant ? [O/n]
+```
+
+Une réponse affirmative (entrée vide, `O`, `oui`) lance `sudo pacman -S --needed flatpak`, puis propose d’ajouter Flathub :
+
+```
+packfind: Le dépôt Flathub n'est pas configuré. L'ajouter maintenant ? [O/n]
+```
+
+L’ajout est `flatpak remote-add --user|--system --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo`. La portée suit `PACKFIND_FLATPAK_SCOPE` si elle est posée, sinon `--user` (ou `--system` si on est root). Ensuite `packfind` enchaîne sur la liste Flatpak. Après une première installation de Flatpak, une reconnexion (ou un redémarrage de la session) peut être nécessaire pour que les applications apparaissent dans le lanceur.
+
+`--dry-run` affiche ces commandes sans les lancer. Si l’on refuse, ou s’il n’y a pas de terminal, `packfind` s’arrête avec un message clair au lieu de planter :
 
 ```
 packfind: Flatpak est introuvable.
 Pour l'installer, puis ajouter Flathub :
-  sudo pacman -S flatpak
-  flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+  sudo pacman -S --needed flatpak
+  flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
 ```
 
-Le retrait n’exige que `flatpak` ; la liste, la fiche et l’installation demandent aussi Flathub.
+Le retrait n’exige que `flatpak` ; la liste, la fiche et l’installation demandent aussi Flathub. Il n’y a pas d’option `--yes` : l’installation de Flatpak ou de Flathub demande toujours confirmation dans un terminal.
 
 ## Habillage
 

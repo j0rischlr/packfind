@@ -63,7 +63,10 @@ setup() {
   export PACKFIND_SUDO_LOG="$sandbox/logs/sudo"
   export PACKFIND_MENU_LOG="$sandbox/logs/menu"
   export PACKFIND_FLATPAK_LOG="$sandbox/logs/flatpak"
-  unset AUR_HELPER PACKFIND_PICK NO_COLOR PACKFIND_CACHE_TTL PACKFIND_FAKE_HEADER PACKFIND_NO_BANNER PACKFIND_YAY_SLEEP PACKFIND_MENU_PICK PACKFIND_FP_REMOTES PACKFIND_FP_INFO_FAIL PACKFIND_FP_INFO_SLEEP PACKFIND_FP_LIST_FAIL PACKFIND_FP_NOT_INSTALLED PACKFIND_FLATPAK_SCOPE PACKFIND_FLATPAK_TIMEOUT
+  export PACKFIND_FLATPAK_MOCK="$sandbox/flatpak.mock"
+  export PACKFIND_FLATPAK_BIN="$sandbox/bin/flatpak"
+  export PACKFIND_FP_ADDED="$sandbox/logs/fp-added"
+  unset AUR_HELPER PACKFIND_PICK NO_COLOR PACKFIND_CACHE_TTL PACKFIND_FAKE_HEADER PACKFIND_NO_BANNER PACKFIND_YAY_SLEEP PACKFIND_MENU_PICK PACKFIND_PTY_ANSWERS PACKFIND_FP_REMOTES PACKFIND_FP_INFO_FAIL PACKFIND_FP_INFO_SLEEP PACKFIND_FP_LIST_FAIL PACKFIND_FP_NOT_INSTALLED PACKFIND_FLATPAK_SCOPE PACKFIND_FLATPAK_TIMEOUT
   : >"$PACKFIND_YAY_LOG"
   : >"$PACKFIND_PARU_LOG"
   : >"$PACKFIND_PACMAN_LOG"
@@ -71,10 +74,11 @@ setup() {
   : >"$PACKFIND_SUDO_LOG"
   : >"$PACKFIND_MENU_LOG"
   : >"$PACKFIND_FLATPAK_LOG"
+  : >"$PACKFIND_FP_ADDED"
 
   ln -sfn /bin/bash "$sandbox/bin/bash"
   local tool path
-  for tool in awk sort mktemp mkdir mv rm sed grep head tail cat date stat readlink basename sleep kill cut timeout; do
+  for tool in awk sort mktemp mkdir mv rm sed grep head tail cat date stat readlink basename sleep kill cut timeout cp chmod tr; do
     path=$(command -v "$tool")
     [[ -n "$path" ]] || fail "outil système manquant : $tool"
     ln -sfn "$path" "$sandbox/bin/$tool"
@@ -224,6 +228,12 @@ Paqueteur                 : Someone <x@archlinux.org>
 INFO
     ;;
   -S)
+    for a in "$@"; do
+      if [[ "$a" == "flatpak" && -n "${PACKFIND_FLATPAK_BIN:-}" && -f "${PACKFIND_FLATPAK_MOCK:-}" ]]; then
+        cp -- "$PACKFIND_FLATPAK_MOCK" "$PACKFIND_FLATPAK_BIN"
+        chmod 755 "$PACKFIND_FLATPAK_BIN"
+      fi
+    done
     printf 'installé-faux %s\n' "$*"
     ;;
   -Q)
@@ -320,6 +330,9 @@ EOF
 set -euo pipefail
 printf '%s\n' "$*" >> "${PACKFIND_FLATPAK_LOG:?}"
 remotes=${PACKFIND_FP_REMOTES-system}
+if [[ -s "${PACKFIND_FP_ADDED:-}" ]]; then
+  remotes="$remotes $(tr '\n' ' ' <"$PACKFIND_FP_ADDED")"
+fi
 orig=$*
 cmd=${1:-}
 shift || true
@@ -400,6 +413,12 @@ INFO
   install | uninstall)
     printf 'faux flatpak %s\n' "$orig"
     ;;
+  remote-add)
+    if [[ -n "${PACKFIND_FP_ADDED:-}" ]]; then
+      printf '%s\n' "${scope:-user}" >>"$PACKFIND_FP_ADDED"
+    fi
+    printf 'faux flatpak %s\n' "$orig"
+    ;;
   *)
     printf 'flatpak inattendu : %s\n' "$cmd $*" >&2
     exit 1
@@ -408,7 +427,9 @@ esac
 EOF
 
   chmod 755 "$sandbox/bin/yay" "$sandbox/bin/paru" "$sandbox/bin/pacman" "$sandbox/bin/sudo" "$sandbox/bin/fzf" "$sandbox/bin/flatpak"
+  cp -- "$sandbox/bin/flatpak" "$PACKFIND_FLATPAK_MOCK"
 }
+
 
 aur() {
   env PATH="$sandbox/bin" "$@"
@@ -745,7 +766,7 @@ import os, pty, select, sys, time
 
 packfind = os.environ["PACKFIND_BIN"]
 env = os.environ.copy()
-env["PATH"] = os.environ["PACKFIND_PATH"]
+env["PATH"] = os.environ["PACKFIND_PATH"]  # bac à sable seulement
 env["TERM"] = "xterm-256color"
 cols = int(os.environ.get("PTY_COLS", "100"))
 env["COLUMNS"] = str(cols)
@@ -897,7 +918,7 @@ import errno, os, pty, select, signal, sys, time
 
 packfind = os.environ["PACKFIND_BIN"]
 env = os.environ.copy()
-env["PATH"] = os.environ["PACKFIND_PATH"]
+env["PATH"] = os.environ["PACKFIND_PATH"]  # bac à sable seulement
 env["TERM"] = "xterm-256color"
 env.pop("NO_COLOR", None)
 env.pop("PACKFIND_NO_BANNER", None)
@@ -1075,7 +1096,7 @@ import os, pty, select, sys, time
 
 packfind = os.environ["PACKFIND_BIN"]
 env = os.environ.copy()
-env["PATH"] = os.environ["PACKFIND_PATH"]
+env["PATH"] = os.environ["PACKFIND_PATH"]  # bac à sable seulement
 env["TERM"] = "xterm-256color"
 env.pop("NO_COLOR", None)
 env.pop("PACKFIND_NO_BANNER", None)
@@ -1392,7 +1413,7 @@ test_flatpak() {
   [[ "$out" == "flatpak install --user -y flathub org.gimp.GIMP" ]] || fail "dry-run flatpak (utilisateur) : $out"
   out=$(PACKFIND_FP_REMOTES="system user" stdout_of "$packfind" --flatpak --dry-run --select org.gimp.GIMP)
   [[ "$out" == "flatpak install --user -y flathub org.gimp.GIMP" ]] || fail "Flathub en user et system : l'utilisateur gagne : $out"
-  out=$(PACKFIND_FLATPAK_SCOPE=system PACKFIND_FP_REMOTES=user stdout_of "$packfind" --flatpak --dry-run --select org.gimp.GIMP)
+  out=$(PACKFIND_FLATPAK_SCOPE=system PACKFIND_FP_REMOTES="system user" stdout_of "$packfind" --flatpak --dry-run --select org.gimp.GIMP)
   [[ "$out" == "flatpak install --system -y flathub org.gimp.GIMP" ]] || fail "PACKFIND_FLATPAK_SCOPE force la portée : $out"
   out=$(PACKFIND_FP_REMOTES=user stdout_of "$packfind" --flatpak --refresh --list Spotify)
   assert_contains "$out" "com.spotify.Client" "liste en portée utilisateur"
@@ -1499,8 +1520,8 @@ test_flatpak() {
   # Flatpak ou Flathub absent : message en français, pas de plantage.
   err=$(PACKFIND_FP_REMOTES="" aur "$packfind" --flatpak --list 2>&1 >/dev/null) && fail "Flathub absent : doit échouer"
   assert_contains "$err" "Flathub n'est pas configuré" "Flathub absent : message"
-  assert_contains "$err" "sudo pacman -S flatpak" "Flathub absent : commande d'installation"
-  assert_contains "$err" "flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo" "Flathub absent : commande remote-add"
+  assert_contains "$err" "sudo pacman -S --needed flatpak" "Flathub absent : commande d'installation"
+  assert_contains "$err" "flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo" "Flathub absent : commande remote-add"
   err=$(PACKFIND_FP_REMOTES="" aur "$packfind" --flatpak --dry-run --select org.gimp.GIMP 2>&1 >/dev/null) && fail "Flathub absent : l'installation doit échouer"
   assert_contains "$err" "Flathub n'est pas configuré" "Flathub absent : message à l'installation"
   rm -f -- "$sandbox/bin/flatpak"
@@ -1508,12 +1529,316 @@ test_flatpak() {
     # shellcheck disable=SC2086
     err=$(aur "$packfind" $rc 2>&1 >/dev/null) && fail "flatpak absent : $rc doit échouer"
     assert_contains "$err" "Flatpak est introuvable" "flatpak absent ($rc) : message"
-    assert_contains "$err" "sudo pacman -S flatpak" "flatpak absent ($rc) : commande d'installation"
-    assert_contains "$err" "flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo" "flatpak absent ($rc) : commande remote-add"
+    assert_contains "$err" "sudo pacman -S --needed flatpak" "flatpak absent ($rc) : commande d'installation"
+    assert_contains "$err" "flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo" "flatpak absent ($rc) : commande remote-add"
   done
   # pacman et AUR restent utilisables sans flatpak.
   out=$(stdout_of "$packfind" --pacman --list)
   assert_contains "$out" "extra/bash" "--pacman fonctionne sans flatpak"
+}
+
+# Lance packfind dans un PTY, envoie une réponse à chaque invite [O/n],
+# et écrit la sortie dans $1. Arguments suivants : la commande packfind.
+pty_packfind() {
+  local captured=$1
+  shift
+  if ! command -v python3 >/dev/null 2>&1; then
+    fail "python3 est requis pour le test PTY de l'installation Flatpak"
+  fi
+  local script=$sandbox/pty_offer.py
+  local argfile=$sandbox/pty_args
+  printf '%s\n' "$@" >"$argfile"
+  cat >"$script" <<'PY'
+import os, pty, select, sys, time
+
+argfile = os.environ["PACKFIND_PTY_ARGS"]
+# PACKFIND_PTY_ANSWERS : réponses séparées par une virgule (o, n, vide = « »).
+raw = os.environ.get("PACKFIND_PTY_ANSWERS", "")
+answers = raw.split(",") if "PACKFIND_PTY_ANSWERS" in os.environ else []
+
+argv = [os.environ["PACKFIND_BIN"]]
+with open(argfile, encoding="utf-8") as f:
+    argv.extend(line.rstrip("\n") for line in f if line.strip() != "")
+
+env = os.environ.copy()
+env["PATH"] = os.environ["PACKFIND_PATH"]  # bac à sable seulement
+env["TERM"] = "xterm-256color"
+env.pop("NO_COLOR", None)
+
+pid, fd = pty.fork()
+if pid == 0:
+    os.execve(argv[0], argv, env)
+
+data = bytearray()
+sent = 0
+status = None
+deadline = time.time() + 10
+while time.time() < deadline:
+    r, _, _ = select.select([fd], [], [], 0.1)
+    if r:
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        data.extend(chunk)
+        text = data.decode("utf-8", "replace")
+        n = text.count("[O/n]")
+        while sent < n and sent < len(answers):
+            os.write(fd, answers[sent].encode() + b"\n")
+            sent += 1
+    else:
+        try:
+            wpid, st = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            break
+        else:
+            if wpid:
+                status = st
+                break
+
+for _ in range(10):
+    r, _, _ = select.select([fd], [], [], 0.05)
+    if not r:
+        break
+    try:
+        chunk = os.read(fd, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    data.extend(chunk)
+
+if status is None:
+    # Ne pas bloquer indéfiniment si packfind attend encore une saisie.
+    end = time.time() + 2
+    while time.time() < end and status is None:
+        try:
+            wpid, st = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            status = 0
+            break
+        else:
+            if wpid:
+                status = st
+                break
+        time.sleep(0.1)
+    if status is None:
+        if pid and pid > 1:
+            try:
+                os.kill(pid, 15)
+            except OSError:
+                pass
+        try:
+            _wpid, status = os.waitpid(pid, 0)
+        except ChildProcessError:
+            status = 0
+sys.stdout.buffer.write(data)
+if status is not None and os.WIFEXITED(status):
+    sys.exit(os.WEXITSTATUS(status))
+sys.exit(124)
+PY
+  # La variable peut avoir été assignée sans export : on la passe à python.
+  export PACKFIND_PTY_ANSWERS="${PACKFIND_PTY_ANSWERS-}"
+  local rc=0
+  PACKFIND_BIN=$packfind PACKFIND_PATH="$sandbox/bin" PACKFIND_PTY_ARGS="$argfile" \
+    python3 "$script" >"$captured" || rc=$?
+  return "$rc"
+}
+
+test_flatpak_setup() {
+  setup
+  captured=$sandbox/pty_offer.out
+  local err out captured rc n
+
+  # Sans TTY : pas d'invite, message actuel (déjà couvert dans test_flatpak),
+  # et aucune commande lancée.
+  rm -f -- "$sandbox/bin/flatpak"
+  : >"$PACKFIND_PACMAN_LOG"
+  : >"$PACKFIND_FLATPAK_LOG"
+  err=$(aur "$packfind" --flatpak --list 2>&1 >/dev/null) && fail "sans TTY, flatpak absent doit échouer"
+  assert_contains "$err" "Flatpak est introuvable" "sans TTY : message"
+  assert_not_contains "$err" "L'installer maintenant" "sans TTY : pas d'invite"
+  n=$(grep -c -- '--needed flatpak' "$PACKFIND_PACMAN_LOG" || true)
+  [[ "$n" == 0 ]] || fail "sans TTY : pacman ne doit pas installer flatpak"
+  err=$(PACKFIND_FP_REMOTES="" aur "$packfind" --flatpak --list 2>&1 >/dev/null) && fail "sans TTY, Flathub absent doit échouer"
+  # flatpak est toujours absent ici ; on le remet pour le cas Flathub seul.
+  cp -- "$PACKFIND_FLATPAK_MOCK" "$sandbox/bin/flatpak"
+  chmod 755 "$sandbox/bin/flatpak"
+  err=$(PACKFIND_FP_REMOTES="" aur "$packfind" --flatpak --list 2>&1 >/dev/null) && fail "sans TTY, Flathub seul doit échouer"
+  assert_contains "$err" "Flathub n'est pas configuré" "sans TTY, Flathub seul : message"
+  assert_not_contains "$err" "L'ajouter maintenant" "sans TTY, Flathub seul : pas d'invite"
+  assert_not_contains "$(cat "$PACKFIND_FLATPAK_LOG")" "remote-add" "sans TTY : pas de remote-add"
+
+  if ! command -v python3 >/dev/null 2>&1; then
+    printf 'python3 absent, tests PTY de l'\''offre Flatpak ignorés\n'
+    return 0
+  fi
+
+  captured=$sandbox/pty_offer.out
+
+  # Refus : Flatpak absent, réponse n.
+  setup
+  captured=$sandbox/pty_offer.out
+  rm -f -- "$sandbox/bin/flatpak"
+  : >"$PACKFIND_PACMAN_LOG"
+  PACKFIND_PTY_ANSWERS=n
+  export PACKFIND_PTY_ANSWERS
+  pty_packfind "$captured" --flatpak --list || true
+  if ! grep -q "L'installer maintenant" "$captured"; then
+    printf 'sortie PTY :\n' >&2
+    cat -v "$captured" >&2
+    fail "PTY refus : l'invite d'installation doit apparaître"
+  fi
+  assert_contains "$(cat "$captured")" "Flatpak est introuvable" "PTY refus : message avec les commandes"
+  assert_contains "$(cat "$captured")" "sudo pacman -S --needed flatpak" "PTY refus : commande pacman"
+  n=$(grep -c -- '--needed flatpak' "$PACKFIND_PACMAN_LOG" || true)
+  [[ "$n" == 0 ]] || fail "PTY refus : pacman ne doit pas lancer l'installation"
+  assert_not_contains "$(cat "$captured")" "Ces commandes n'ont pas été exécutées" "PTY refus : pas un dry-run"
+
+  # --dry-run, oui puis oui : affiche les deux commandes, ne les lance pas.
+  setup
+  captured=$sandbox/pty_offer.out
+  rm -f -- "$sandbox/bin/flatpak"
+  : >"$PACKFIND_PACMAN_LOG"
+  : >"$PACKFIND_SUDO_LOG"
+  : >"$PACKFIND_FLATPAK_LOG"
+  PACKFIND_PTY_ANSWERS=o,o
+  set +e
+  pty_packfind "$captured" --flatpak --dry-run --list
+  rc=$?
+  set -e
+  [[ "$rc" == 0 ]] || fail "PTY dry-run accepté doit réussir (code $rc)"
+  if ! grep -q 'sudo pacman -S --needed flatpak' "$captured"; then
+    printf 'sortie PTY :\n' >&2
+    cat -v "$captured" >&2
+    fail "PTY dry-run : commande pacman affichée"
+  fi
+  assert_contains "$(cat "$captured")" "flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo" "PTY dry-run : commande remote-add (user)"
+  assert_contains "$(cat "$captured")" "Ces commandes n'ont pas été exécutées (--dry-run)." "PTY dry-run : mention"
+  n=$(grep -c -- '--needed flatpak' "$PACKFIND_PACMAN_LOG" || true)
+  [[ "$n" == 0 ]] || fail "PTY dry-run : pacman ne doit pas lancer l'installation"
+  assert_not_contains "$(cat "$PACKFIND_FLATPAK_LOG")" "remote-add" "PTY dry-run : pas de remote-add réel"
+  [[ ! -e "$sandbox/bin/flatpak" ]] || fail "PTY dry-run : flatpak ne doit pas être installé"
+
+  # Installation réelle, oui puis oui, puis la liste.
+  # Flathub n'est pas encore configuré après l'installation du paquet.
+  setup
+  captured=$sandbox/pty_offer.out
+  rm -f -- "$sandbox/bin/flatpak"
+  : >"$PACKFIND_PACMAN_LOG"
+  : >"$PACKFIND_FLATPAK_LOG"
+  : >"$PACKFIND_FP_ADDED"
+  export PACKFIND_FP_REMOTES=""
+  PACKFIND_PTY_ANSWERS=oui,oui
+  set +e
+  pty_packfind "$captured" --flatpak --list
+  rc=$?
+  set -e
+  [[ "$rc" == 0 ]] || {
+    printf 'sortie PTY :\n' >&2
+    cat -v "$captured" >&2
+    fail "PTY installation réelle doit réussir (code $rc)"
+  }
+  if ! grep -q 'org.mozilla.firefox' "$captured"; then
+    printf 'sortie PTY :\n' >&2
+    cat -v "$captured" >&2
+    fail "PTY installation : la liste Flatpak doit suivre"
+  fi
+  assert_contains "$(cat "$captured")" "reconnexion" "PTY installation : avertissement de session"
+  assert_contains "$(cat "$PACKFIND_PACMAN_LOG")" "-S --needed flatpak" "PTY installation : pacman -S --needed flatpak"
+  assert_contains "$(cat "$PACKFIND_FLATPAK_LOG")" "remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo" "PTY installation : remote-add --user"
+  [[ -x "$sandbox/bin/flatpak" ]] || fail "PTY installation : flatpak doit être restauré"
+  unset PACKFIND_FP_REMOTES
+
+  # Flathub seul, refus.
+  setup
+  captured=$sandbox/pty_offer.out
+  : >"$PACKFIND_FLATPAK_LOG"
+  export PACKFIND_FP_REMOTES=""
+  PACKFIND_PTY_ANSWERS=n
+  pty_packfind "$captured" --flatpak --list || true
+  unset PACKFIND_FP_REMOTES
+  if ! grep -q "L'ajouter maintenant" "$captured"; then
+    printf 'sortie PTY :\n' >&2
+    cat -v "$captured" >&2
+    fail "PTY Flathub refus : l'invite doit apparaître"
+  fi
+  assert_contains "$(cat "$captured")" "Flathub n'est pas configuré" "PTY Flathub refus : message"
+  assert_not_contains "$(cat "$PACKFIND_FLATPAK_LOG")" "remote-add" "PTY Flathub refus : pas de remote-add"
+
+  # Flathub seul, --dry-run, oui.
+  setup
+  captured=$sandbox/pty_offer.out
+  : >"$PACKFIND_FLATPAK_LOG"
+  export PACKFIND_FP_REMOTES=""
+  PACKFIND_PTY_ANSWERS=o
+  set +e
+  pty_packfind "$captured" --flatpak --dry-run --select org.gimp.GIMP
+  rc=$?
+  set -e
+  unset PACKFIND_FP_REMOTES
+  [[ "$rc" == 0 ]] || fail "PTY Flathub dry-run doit réussir (code $rc)"
+  assert_contains "$(cat "$captured")" "flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo" "PTY Flathub dry-run : commande"
+  assert_contains "$(cat "$captured")" "Ces commandes n'ont pas été exécutées (--dry-run)." "PTY Flathub dry-run : mention"
+  assert_not_contains "$(cat "$captured")" "flatpak install" "PTY Flathub dry-run : pas l'installation de l'application"
+  assert_not_contains "$(cat "$PACKFIND_FLATPAK_LOG")" "remote-add" "PTY Flathub dry-run : pas de remote-add réel"
+
+  # Flathub seul, ajout réel, puis la liste.
+  setup
+  captured=$sandbox/pty_offer.out
+  : >"$PACKFIND_FLATPAK_LOG"
+  : >"$PACKFIND_FP_ADDED"
+  export PACKFIND_FP_REMOTES=""
+  PACKFIND_PTY_ANSWERS=o
+  set +e
+  pty_packfind "$captured" --flatpak --list
+  rc=$?
+  set -e
+  unset PACKFIND_FP_REMOTES
+  [[ "$rc" == 0 ]] || {
+    printf 'sortie PTY :\n' >&2
+    cat -v "$captured" >&2
+    fail "PTY Flathub ajout réel doit réussir (code $rc)"
+  }
+  assert_contains "$(cat "$captured")" "org.mozilla.firefox" "PTY Flathub ajout : la liste suit"
+  assert_contains "$(cat "$PACKFIND_FLATPAK_LOG")" "remote-add --user --if-not-exists flathub" "PTY Flathub ajout : remote-add --user"
+
+  # Portée forcée : --system.
+  setup
+  captured=$sandbox/pty_offer.out
+  : >"$PACKFIND_FLATPAK_LOG"
+  export PACKFIND_FP_REMOTES=""
+  export PACKFIND_FLATPAK_SCOPE=system
+  PACKFIND_PTY_ANSWERS=o
+  set +e
+  pty_packfind "$captured" --flatpak --dry-run --list
+  rc=$?
+  set -e
+  unset PACKFIND_FP_REMOTES PACKFIND_FLATPAK_SCOPE
+  [[ "$rc" == 0 ]] || fail "PTY Flathub --system dry-run doit réussir (code $rc)"
+  assert_contains "$(cat "$captured")" "flatpak remote-add --system --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo" "PTY Flathub : portée system"
+
+  # Menu : ligne sélectionnable avec la mention d'installation.
+  setup
+  captured=$sandbox/pty_offer.out
+  rm -f -- "$sandbox/bin/flatpak"
+  export PACKFIND_MENU_PICK="Applications (Flatpak)  — flatpak absent, installation proposée"
+  export PACKFIND_PTY_ANSWERS=n
+  pty_packfind "$captured" --dry-run || true
+  unset PACKFIND_MENU_PICK
+  if ! grep -q 'flatpak absent, installation proposée' "$PACKFIND_MENU_LOG"; then
+    printf 'menu :\n' >&2
+    cat -v "$PACKFIND_MENU_LOG" >&2
+    fail "le menu doit mentionner l'installation proposée quand flatpak manque"
+  fi
+  if ! grep -q "L'installer maintenant" "$captured"; then
+    printf 'sortie PTY :\n' >&2
+    cat -v "$captured" >&2
+    fail "choisir Flatpak dans le menu doit proposer l'installation"
+  fi
+  unset PACKFIND_PTY_ANSWERS
 }
 
 test_help_and_version
@@ -1533,6 +1858,7 @@ test_banner_spinner_pty
 test_spinner_ctrl_c_pty
 test_pacman_and_aur_flags
 test_flatpak
+test_flatpak_setup
 test_source_menu_pty
 test_rows_alignment
 test_preview_fold

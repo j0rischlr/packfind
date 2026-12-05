@@ -50,6 +50,9 @@ NO_BANNER=0
 ROWS=0
 FLATPAK_SCOPE="${PACKFIND_FLATPAK_SCOPE:-}"
 FLATPAK_TIMEOUT="${PACKFIND_FLATPAK_TIMEOUT:-8}"
+readonly FLATHUB_REPO="https://dl.flathub.org/repo/flathub.flatpakrepo"
+# 1 si l'utilisateur a refusé l'ajout de Flathub pendant l'installation de Flatpak.
+FLATHUB_DECLINED=0
 USE_CHROME=0
 SPINNER_PID=""
 SPINNER_ACTIVE=0
@@ -510,6 +513,10 @@ Sans option de source, dans un terminal, un menu fzf propose :
   AUR (yay/paru)
   Applications (Flatpak)
 
+Si Flatpak ou le dépôt Flathub manque, packfind propose de l'installer
+(dans un terminal). Sans terminal, ou en cas de refus, les commandes
+sont affichées. --dry-run les montre sans les lancer.
+
 Options :
   -a, --all            Dépôts officiels et AUR (sans menu)
       --pacman         Dépôts officiels seulement, via pacman (sans menu)
@@ -607,10 +614,10 @@ require_pacman() {
 
 # Aide affichée quand Flatpak ou Flathub manque : jamais de plantage muet.
 flatpak_howto() {
-  cat <<'EOF'
+  cat <<EOF
 Pour l'installer, puis ajouter Flathub :
-  sudo pacman -S flatpak
-  flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+  sudo pacman -S --needed flatpak
+  flatpak remote-add --$(flatpak_remote_scope) --if-not-exists flathub ${FLATHUB_REPO}
 EOF
 }
 
@@ -618,15 +625,123 @@ flatpak_present() {
   command -v flatpak >/dev/null 2>&1
 }
 
+# Portée pour un nouveau dépôt Flathub : PACKFIND_FLATPAK_SCOPE si elle
+# est posée, sinon --user (ou --system si on est root).
+flatpak_remote_scope() {
+  if [[ "$FLATPAK_SCOPE" == "user" || "$FLATPAK_SCOPE" == "system" ]]; then
+    printf '%s\n' "$FLATPAK_SCOPE"
+    return 0
+  fi
+  if [[ "${EUID:-0}" -eq 0 ]]; then
+    printf 'system\n'
+  else
+    printf 'user\n'
+  fi
+}
+
+# Question oui/non sur un vrai terminal. Sans TTY, on n'interroge pas
+# (les tests et les tuyaux gardent le message avec les commandes).
+flatpak_can_prompt() {
+  [[ -r /dev/tty && -w /dev/tty ]] || return 1
+  [[ -t 1 || -t 2 ]] || return 1
+  return 0
+}
+
+# Défaut : oui (entrée vide, O, oui, y, yes). n / non / no : non.
+# Toute autre saisie repose la question.
+ask_yes_tty() {
+  local prompt="$1" reply
+  stop_spinner
+  while true; do
+    # read -p affiche l'invite tout de suite (un printf sans saut de
+    # ligne vers /dev/tty resterait dans le tampon et bloquerait les tests).
+    if ! IFS= read -r -p "packfind: $prompt" reply </dev/tty; then
+      printf '\n' >/dev/tty
+      return 1
+    fi
+    reply="${reply#"${reply%%[![:space:]]*}"}"
+    reply="${reply%"${reply##*[![:space:]]}"}"
+    case "$reply" in
+      '' | o | O | oui | Oui | OUI | y | Y | yes | Yes | YES) return 0 ;;
+      n | N | non | Non | NON | no | No | NO) return 1 ;;
+    esac
+  done
+}
+
+# Propose d'installer le paquet flatpak (sudo pacman -S --needed flatpak).
+# 0 si accepté (et installé, ou seulement affiché en --dry-run), 1 sinon.
+offer_install_flatpak() {
+  flatpak_can_prompt || return 1
+  if ! ask_yes_tty "Flatpak n'est pas installé. L'installer maintenant ? [O/n] "; then
+    return 1
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    print_cmd sudo pacman -S --needed flatpak
+    return 0
+  fi
+  require_pacman
+  start_sudo_keepalive
+  info "Commande : $(print_cmd sudo pacman -S --needed flatpak)"
+  sudo pacman -S --needed flatpak || die "L'installation de Flatpak a échoué."
+  hash -r 2>/dev/null || true
+  flatpak_present || die "Flatpak a été installé, mais la commande flatpak est introuvable dans le PATH."
+  info "Après une première installation de Flatpak, une reconnexion (ou un redémarrage de la session) peut être nécessaire pour que les applications apparaissent dans le lanceur."
+  return 0
+}
+
+# Propose d'ajouter le dépôt Flathub. 0 si ajouté (ou affiché en --dry-run).
+offer_add_flathub() {
+  local scope
+  scope=$(flatpak_remote_scope)
+  flatpak_can_prompt || return 1
+  if ! ask_yes_tty "Le dépôt Flathub n'est pas configuré. L'ajouter maintenant ? [O/n] "; then
+    return 1
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    print_cmd flatpak remote-add "--${scope}" --if-not-exists flathub "$FLATHUB_REPO"
+    return 0
+  fi
+  info "Commande : $(print_cmd flatpak remote-add "--${scope}" --if-not-exists flathub "$FLATHUB_REPO")"
+  flatpak remote-add "--${scope}" --if-not-exists flathub "$FLATHUB_REPO" ||
+    die "L'ajout du dépôt Flathub a échoué."
+  FLATPAK_SCOPE=$scope
+  return 0
+}
+
+# S'assure que la commande flatpak est là, et enchaîne sur Flathub
+# après une installation fraîche. En --dry-run, affiche les commandes
+# acceptées puis quitte (le paquet n'est pas vraiment installé).
+ensure_flatpak_pkg() {
+  if flatpak_present; then
+    return 0
+  fi
+  offer_install_flatpak || die "$(printf 'Flatpak est introuvable.\n'; flatpak_howto)"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    offer_add_flathub || true
+    info "Ces commandes n'ont pas été exécutées (--dry-run)."
+    exit 0
+  fi
+  if ! flathub_scope; then
+    if ! offer_add_flathub; then
+      FLATHUB_DECLINED=1
+    fi
+  fi
+}
+
 # Cherche le dépôt « flathub » : en --user d'abord, sinon en --system.
 # Renseigne FLATPAK_SCOPE (user ou system) ; code 1 si Flathub est absent.
 flathub_scope() {
   local scope
+  local -a scopes
+  # Si la portée est forcée, on vérifie quand même que Flathub y est
+  # vraiment (sinon on proposera de l'ajouter dans cette portée).
   if [[ "$FLATPAK_SCOPE" == "user" || "$FLATPAK_SCOPE" == "system" ]]; then
-    return 0
+    scopes=("$FLATPAK_SCOPE")
+  else
+    FLATPAK_SCOPE=""
+    scopes=(user system)
   fi
-  FLATPAK_SCOPE=""
-  for scope in user system; do
+  for scope in "${scopes[@]}"; do
     if flatpak remotes "--${scope}" --columns=name 2>/dev/null |
       awk '$1 == "flathub" { found = 1 } END { exit !found }'; then
       FLATPAK_SCOPE=$scope
@@ -636,15 +751,30 @@ flathub_scope() {
   return 1
 }
 
-# Retrait : seul Flatpak est nécessaire.
+# Retrait : seul Flatpak est nécessaire (Flathub est proposé s'il manque
+# juste après l'installation du paquet, mais n'est pas exigé).
 require_flatpak_bin() {
-  flatpak_present || die "$(printf 'Flatpak est introuvable.\n'; flatpak_howto)"
+  ensure_flatpak_pkg
 }
 
 # Installation, liste, fiche : Flatpak et le dépôt Flathub.
 require_flatpak() {
-  require_flatpak_bin
-  flathub_scope || die "$(printf "Le dépôt Flathub n'est pas configuré dans Flatpak.\n"; flatpak_howto)"
+  ensure_flatpak_pkg
+  if flathub_scope; then
+    return 0
+  fi
+  if [[ "$FLATHUB_DECLINED" -eq 1 ]]; then
+    die "$(printf "Le dépôt Flathub n'est pas configuré dans Flatpak.\n"; flatpak_howto)"
+  fi
+  if offer_add_flathub; then
+    # En --dry-run l'ajout n'a pas vraiment eu lieu : on s'arrête là.
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      info "Ces commandes n'ont pas été exécutées (--dry-run)."
+      exit 0
+    fi
+    return 0
+  fi
+  die "$(printf "Le dépôt Flathub n'est pas configuré dans Flatpak.\n"; flatpak_howto)"
 }
 
 require_fzf() {
@@ -1813,7 +1943,7 @@ pick_source() {
     aur_line="AUR (yay/paru)  — yay/paru introuvable"
   fi
   if ! flatpak_present; then
-    flatpak_line="Applications (Flatpak)  — flatpak introuvable"
+    flatpak_line="Applications (Flatpak)  — flatpak absent, installation proposée"
   fi
   header=$'↑↓ choisir · Entrée valide · Échap quitte'
   set +e

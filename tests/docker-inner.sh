@@ -119,8 +119,9 @@ empty_home=$(mktemp -d)
 err=$(HOME="$empty_home" XDG_CACHE_HOME="$empty_home/.cache" "$packfind" --flatpak --list 2>&1 >/dev/null) \
   && fail "--flatpak sans Flathub doit échouer"
 grep -q "Flathub n'est pas configuré" <<< "$err" || fail "message Flathub absent : $err"
-grep -q 'flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo' <<< "$err" \
-  || fail "commande remote-add absente : $err"
+if ! grep -q 'flatpak remote-add' <<< "$err" || ! grep -q 'flathub.flatpakrepo' <<< "$err"; then
+  fail "commande remote-add absente : $err"
+fi
 rm -rf -- "$empty_home"
 
 step "flatpak : liste Flathub (réseau requis)"
