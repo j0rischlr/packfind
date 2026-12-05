@@ -2,7 +2,7 @@
 pkgname=packfind
 pkgver=1.0.0
 pkgrel=1
-pkgdesc='Sélecteur fzf pour chercher et installer des paquets AUR'
+pkgdesc='Sélecteur fzf pour chercher et installer des paquets pacman, AUR et Flatpak'
 arch=('any')
 url='https://wiki.archlinux.org/title/AUR_helpers'
 license=('MIT')
@@ -10,12 +10,13 @@ depends=('bash' 'fzf' 'pacman')
 optdepends=(
   'yay: assistant AUR'
   'paru: assistant AUR'
+  'flatpak: applications Flatpak de Flathub (--flatpak)'
   'sudo: installation et suppression des paquets'
 )
 source=('packfind' 'LICENSE')
 sha256sums=(
-  '1509d20f4a4c015b4f617a79c7c1e7560c0c7a3de3559e501df336fe52e2d61d'
-  '49c71f998a7f1f23fd0e4e73024c6e38527b3bb560d8ffabedd51825f3899dfb'
+  '8ed2ced630ffdfd1dcf1d90fe61b4de4aa1954aa1fc653abeed340211887ff32'
+  '0dc7840c150128060382c395d52ea3e207ccbfc65188adc49d4384f49f50192b'
 )
 
 package() {

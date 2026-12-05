@@ -1,7 +1,7 @@
 FROM archlinux:base
 
 RUN pacman -Syu --noconfirm && \
-    pacman -S --noconfirm --needed base-devel git sudo fzf python expect
+    pacman -S --noconfirm --needed base-devel git sudo fzf python expect flatpak
 
 RUN useradd -m -u 1000 builder && \
     printf 'builder ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/builder && \

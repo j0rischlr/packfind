@@ -26,6 +26,7 @@ ver=$("$packfind" --version)
 grep -q '^packfind 1.0.0$' <<< "$ver" || fail "version : $ver"
 help=$("$packfind" --help)
 grep -q -F -- '--review' <<< "$help" || fail "aide"
+grep -q -F -- '--flatpak' <<< "$help" || fail "aide sans --flatpak"
 
 step "yay -Siia (aperçu AUR)"
 preview=$("$packfind" --preview yay)
@@ -109,6 +110,40 @@ printf '%s
 ' "$preview" | grep -q -i bash || fail "aperçu --pacman bash"
 "$packfind" --pacman --list >/tmp/pacman-list.txt
 grep -q 'bash' /tmp/pacman-list.txt || fail "liste --pacman sans bash"
+
+step "flatpak absent ou sans Flathub : message clair"
+if ! command -v flatpak >/dev/null 2>&1; then
+  sudo pacman -S --noconfirm --needed flatpak
+fi
+empty_home=$(mktemp -d)
+err=$(HOME="$empty_home" XDG_CACHE_HOME="$empty_home/.cache" "$packfind" --flatpak --list 2>&1 >/dev/null) \
+  && fail "--flatpak sans Flathub doit échouer"
+grep -q "Flathub n'est pas configuré" <<< "$err" || fail "message Flathub absent : $err"
+grep -q 'flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo' <<< "$err" \
+  || fail "commande remote-add absente : $err"
+rm -rf -- "$empty_home"
+
+step "flatpak : liste Flathub (réseau requis)"
+flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+"$packfind" --flatpak --refresh --list > /tmp/flatpak.list
+n=$(wc -l < /tmp/flatpak.list)
+[[ "$n" -gt 500 ]] || fail "liste Flathub trop courte : $n"
+awk -F '\t' '$1 == "org.mozilla.firefox" { found = 1 } END { exit !found }' /tmp/flatpak.list \
+  || fail "la liste Flathub ne contient pas org.mozilla.firefox"
+[[ -s "${XDG_CACHE_HOME:-$HOME/.cache}/packfind/list-flatpak.txt" ]] || fail "cache Flatpak absent"
+rows=$("$packfind" --flatpak --list --rows)
+grep -q 'Application:' <<< "${rows%%$'\n'*}" || fail "en-tête Flatpak"
+
+step "flatpak : fiche remote-info"
+preview=$("$packfind" --flatpak --preview org.mozilla.firefox)
+grep -q 'Identifiant : org.mozilla.firefox' <<< "$preview" || fail "fiche Flatpak : $preview"
+grep -q 'Installé    : non' <<< "$preview" || fail "fiche Flatpak : état : $preview"
+
+step "flatpak : dry-run installation et retrait"
+cmd=$("$packfind" --flatpak --dry-run --select org.mozilla.firefox)
+[[ "$cmd" == "flatpak install --user -y flathub org.mozilla.firefox" ]] || fail "dry-run flatpak : $cmd"
+cmd=$("$packfind" --remove --flatpak --dry-run --select org.mozilla.firefox)
+[[ "$cmd" == "flatpak uninstall -y org.mozilla.firefox" ]] || fail "dry-run retrait flatpak : $cmd"
 
 step "sélecteur fzf sur un terminal"
 if ! command -v expect >/dev/null 2>&1; then

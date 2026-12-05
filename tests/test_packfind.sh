@@ -62,17 +62,19 @@ setup() {
   export PACKFIND_FZF_LOG="$sandbox/logs/fzf"
   export PACKFIND_SUDO_LOG="$sandbox/logs/sudo"
   export PACKFIND_MENU_LOG="$sandbox/logs/menu"
-  unset AUR_HELPER PACKFIND_PICK NO_COLOR PACKFIND_CACHE_TTL PACKFIND_FAKE_HEADER PACKFIND_NO_BANNER PACKFIND_YAY_SLEEP PACKFIND_MENU_PICK
+  export PACKFIND_FLATPAK_LOG="$sandbox/logs/flatpak"
+  unset AUR_HELPER PACKFIND_PICK NO_COLOR PACKFIND_CACHE_TTL PACKFIND_FAKE_HEADER PACKFIND_NO_BANNER PACKFIND_YAY_SLEEP PACKFIND_MENU_PICK PACKFIND_FP_REMOTES PACKFIND_FP_INFO_FAIL PACKFIND_FP_INFO_SLEEP PACKFIND_FP_LIST_FAIL PACKFIND_FP_NOT_INSTALLED PACKFIND_FLATPAK_SCOPE PACKFIND_FLATPAK_TIMEOUT
   : >"$PACKFIND_YAY_LOG"
   : >"$PACKFIND_PARU_LOG"
   : >"$PACKFIND_PACMAN_LOG"
   : >"$PACKFIND_FZF_LOG"
   : >"$PACKFIND_SUDO_LOG"
   : >"$PACKFIND_MENU_LOG"
+  : >"$PACKFIND_FLATPAK_LOG"
 
   ln -sfn /bin/bash "$sandbox/bin/bash"
   local tool path
-  for tool in awk sort mktemp mkdir mv rm sed grep head tail cat date stat readlink basename sleep kill; do
+  for tool in awk sort mktemp mkdir mv rm sed grep head tail cat date stat readlink basename sleep kill cut timeout; do
     path=$(command -v "$tool")
     [[ -n "$path" ]] || fail "outil système manquant : $tool"
     ln -sfn "$path" "$sandbox/bin/$tool"
@@ -310,7 +312,102 @@ cat >/dev/null
 exit 1
 EOF
 
-  chmod 755 "$sandbox/bin/yay" "$sandbox/bin/paru" "$sandbox/bin/pacman" "$sandbox/bin/sudo" "$sandbox/bin/fzf"
+  cat >"$sandbox/bin/flatpak" <<'EOF'
+#!/bin/bash
+# Faux flatpak : Flathub configuré en --system par défaut (PACKFIND_FP_REMOTES
+# = « user », « system », « user system » ou vide), applications installées :
+# org.mozilla.firefox et com.spotify.Client.
+set -euo pipefail
+printf '%s\n' "$*" >> "${PACKFIND_FLATPAK_LOG:?}"
+remotes=${PACKFIND_FP_REMOTES-system}
+orig=$*
+cmd=${1:-}
+shift || true
+scope=""
+args=()
+for a in "$@"; do
+  case "$a" in
+    --user) scope=user ;;
+    --system) scope=system ;;
+    *) args+=("$a") ;;
+  esac
+done
+set -- "${args[@]+"${args[@]}"}"
+case "$cmd" in
+  remotes)
+    for r in $remotes; do
+      if [[ "$r" == "$scope" ]]; then
+        printf 'flathub\n'
+      fi
+    done
+    ;;
+  remote-ls)
+    if [[ -n "${PACKFIND_FP_LIST_FAIL:-}" ]]; then
+      printf 'error: pas de réseau\n' >&2
+      exit 1
+    fi
+    printf '%s\t%s\t%s\t%s\n' \
+      org.mozilla.firefox Firefox 133.0 'Fast, Private & Safe Web Browser' \
+      com.spotify.Client Spotify 1.2.52 'Online music streaming service' \
+      org.gimp.GIMP 'GNU Image Manipulation Program' 2.10.38 'Create images and edit photographs' \
+      org.videolan.VLC VLC '' 'Multimedia player' \
+      'pas un id' Intrus 1 'ligne invalide'
+    ;;
+  list)
+    case "$*" in
+      *application,name,version*)
+        printf '%s\t%s\t%s\n' org.mozilla.firefox Firefox 133.0 com.spotify.Client Spotify 1.2.52
+        ;;
+      *application,version*)
+        printf '%s\t%s\n' org.mozilla.firefox 133.0 com.spotify.Client 1.2.52
+        ;;
+      *)
+        printf '%s\n' org.mozilla.firefox com.spotify.Client
+        ;;
+    esac
+    ;;
+  remote-info | info)
+    if [[ -n "${PACKFIND_FP_INFO_SLEEP:-}" ]]; then
+      sleep "$PACKFIND_FP_INFO_SLEEP"
+    fi
+    if [[ -n "${PACKFIND_FP_INFO_FAIL:-}" ]]; then
+      printf 'error: Flathub injoignable\n' >&2
+      exit 1
+    fi
+    id=${args[${#args[@]} - 1]}
+    cat <<INFO
+
+Firefox - Fast, Private & Safe Web Browser
+
+          ID: ${id}
+         Ref: app/${id}/x86_64/stable
+        Arch: x86_64
+      Branch: stable
+     Version: 133.0
+     License: MPL-2.0
+      Origin: flathub
+  Collection: org.flathub.Stable
+Installation: system
+   Installed: 262,0 MB
+     Runtime: org.freedesktop.Platform/x86_64/24.08
+         Sdk: org.freedesktop.Sdk/x86_64/24.08
+
+      Commit: 0123456789abcdef
+     Subject: Update to 133.0 (abcdef01)
+        Date: 2026-12-01 10:00:00 +0000
+INFO
+    ;;
+  install | uninstall)
+    printf 'faux flatpak %s\n' "$orig"
+    ;;
+  *)
+    printf 'flatpak inattendu : %s\n' "$cmd $*" >&2
+    exit 1
+    ;;
+esac
+EOF
+
+  chmod 755 "$sandbox/bin/yay" "$sandbox/bin/paru" "$sandbox/bin/pacman" "$sandbox/bin/sudo" "$sandbox/bin/fzf" "$sandbox/bin/flatpak"
 }
 
 aur() {
@@ -1052,6 +1149,25 @@ PY
   [[ "$n" == 0 ]] || fail "le choix pacman du menu ne doit pas appeler yay, obtenu $n"
   n=$(count_exact "$PACKFIND_PACMAN_LOG" "-Sl")
   [[ "$n" == 1 ]] || fail "le choix pacman du menu doit appeler pacman -Sl, obtenu $n"
+  if ! grep -q 'Applications (Flatpak)' "$PACKFIND_MENU_LOG"; then
+    printf 'menu :\n' >&2
+    cat -v "$PACKFIND_MENU_LOG" >&2
+    fail "le menu doit proposer Applications (Flatpak)"
+  fi
+  [[ "$(wc -l <"$PACKFIND_MENU_LOG")" == 3 ]] || fail "le menu doit proposer exactement trois sources"
+
+  # Troisième choix : Flatpak.
+  export PACKFIND_MENU_PICK="Applications (Flatpak)"
+  export PACKFIND_PICK=org.gimp.GIMP
+  PACKFIND_BIN=$packfind PACKFIND_PATH="$sandbox/bin:$PATH" \
+    python3 "$script" >"$captured" || fail "le test PTY du menu Flatpak a échoué"
+  if ! grep -q 'flatpak install --system -y flathub org.gimp.GIMP' "$captured"; then
+    printf 'sortie PTY :\n' >&2
+    cat -v "$captured" >&2
+    fail "après le menu Flatpak, l'installation doit passer par flatpak install"
+  fi
+  n=$(grep -c '^remote-ls' "$PACKFIND_FLATPAK_LOG" || true)
+  [[ "$n" == 1 ]] || fail "le choix Flatpak du menu doit appeler remote-ls, obtenu $n"
   unset PACKFIND_MENU_PICK PACKFIND_PICK
 }
 
@@ -1223,6 +1339,183 @@ test_fzf_tiers() {
   unset PACKFIND_PICK
 }
 
+test_flatpak() {
+  setup
+  local out err n args rc start elapsed
+
+  out=$(stdout_of "$packfind" --flatpak --list)
+  assert_contains "$out" $'org.mozilla.firefox\tFirefox\tinstallé' "Firefox installé est marqué"
+  assert_contains "$out" $'com.spotify.Client\tSpotify\tinstallé' "Spotify installé est marqué"
+  assert_contains "$out" $'org.gimp.GIMP\tGNU Image Manipulation Program' "GIMP est listé"
+  assert_not_contains "$out" $'org.gimp.GIMP\tGNU Image Manipulation Program\tinstallé' "GIMP n'est pas installé"
+  assert_not_contains "$out" "Intrus" "un identifiant invalide est écarté"
+  [[ "$(printf '%s\n' "$out" | sed -n '1p' | cut -f2)" == "Firefox" ]] || fail "liste Flatpak triée par nom : $out"
+  [[ "$(printf '%s\n' "$out" | sed -n '4p' | cut -f2)" == "VLC" ]] || fail "VLC sans version est bien listé : $out"
+  assert_contains "$(cat "$PACKFIND_FLATPAK_LOG")" "remote-ls --system --app --columns=application,name,version,description flathub" "liste via remote-ls flathub (système)"
+  [[ -f "$XDG_CACHE_HOME/packfind/list-flatpak.txt" ]] || fail "le cache Flatpak doit exister"
+  n=$(grep -c '^remote-ls' "$PACKFIND_FLATPAK_LOG" || true)
+  [[ "$n" == 1 ]] || fail "remote-ls appelé $n fois"
+  stdout_of "$packfind" --flatpak --list >/dev/null
+  n=$(grep -c '^remote-ls' "$PACKFIND_FLATPAK_LOG" || true)
+  [[ "$n" == 1 ]] || fail "le cache Flatpak doit éviter un second remote-ls, obtenu $n"
+  stdout_of "$packfind" --flatpak --refresh --list >/dev/null
+  n=$(grep -c '^remote-ls' "$PACKFIND_FLATPAK_LOG" || true)
+  [[ "$n" == 2 ]] || fail "--refresh doit relancer remote-ls, obtenu $n"
+  n=$(count_exact "$PACKFIND_PACMAN_LOG" "-Sl")
+  [[ "$n" == 0 ]] || fail "--flatpak ne doit pas appeler pacman -Sl"
+
+  out=$(stdout_of "$packfind" --flatpak --list lib)
+  [[ -z "$out" ]] || fail "filtre sans résultat : $out"
+  out=$(stdout_of "$packfind" --flatpak --list Firefox)
+  assert_contains "$out" "org.mozilla.firefox" "la requête filtre la liste Flatpak"
+  assert_not_contains "$out" "Spotify" "la requête exclut les autres applications"
+
+  # Colonnes alignées : « Identifiant: » au-dessus des identifiants.
+  out=$(NO_COLOR=1 stdout_of "$packfind" --flatpak --list --rows)
+  local header row
+  header=$(printf '%s\n' "$out" | sed -n '1p' | cut -f2)
+  assert_contains "$header" "Application:" "en-tête Flatpak : Application"
+  assert_contains "$header" "Identifiant:" "en-tête Flatpak : Identifiant"
+  assert_contains "$header" "État:" "en-tête Flatpak : État"
+  row=$(printf '%s\n' "$out" | grep -F 'org.gimp.GIMP' | cut -f2)
+  [[ "$(awk -v s="$header" 'BEGIN { print index(s, "Identifiant:") }')" == "$(awk -v s="$row" 'BEGIN { print index(s, "org.gimp.GIMP") }')" ]] || fail "colonne Identifiant mal alignée : $header / $row"
+  assert_contains "$(printf '%s\n' "$out" | grep -F 'org.mozilla.firefox' | cut -f2)" "✓ installé" "Firefox porte la marque installé"
+  assert_not_contains "$row" "installé" "GIMP n'est pas marqué installé"
+  assert_not_contains "$out" "Paquet:" "pas d'en-tête Paquet en mode Flatpak"
+
+  # Portée : système par défaut, utilisateur si Flathub y est configuré.
+  out=$(stdout_of "$packfind" --flatpak --dry-run --select org.gimp.GIMP,org.videolan.VLC)
+  [[ "$out" == "flatpak install --system -y flathub org.gimp.GIMP org.videolan.VLC" ]] || fail "dry-run flatpak (système) : $out"
+  out=$(stdout_of "$packfind" --flatpak --review --dry-run --select org.gimp.GIMP)
+  [[ "$out" == "flatpak install --system flathub org.gimp.GIMP" ]] || fail "dry-run flatpak --review : $out"
+  out=$(PACKFIND_FP_REMOTES=user stdout_of "$packfind" --flatpak --dry-run --select org.gimp.GIMP)
+  [[ "$out" == "flatpak install --user -y flathub org.gimp.GIMP" ]] || fail "dry-run flatpak (utilisateur) : $out"
+  out=$(PACKFIND_FP_REMOTES="system user" stdout_of "$packfind" --flatpak --dry-run --select org.gimp.GIMP)
+  [[ "$out" == "flatpak install --user -y flathub org.gimp.GIMP" ]] || fail "Flathub en user et system : l'utilisateur gagne : $out"
+  out=$(PACKFIND_FLATPAK_SCOPE=system PACKFIND_FP_REMOTES=user stdout_of "$packfind" --flatpak --dry-run --select org.gimp.GIMP)
+  [[ "$out" == "flatpak install --system -y flathub org.gimp.GIMP" ]] || fail "PACKFIND_FLATPAK_SCOPE force la portée : $out"
+  out=$(PACKFIND_FP_REMOTES=user stdout_of "$packfind" --flatpak --refresh --list Spotify)
+  assert_contains "$out" "com.spotify.Client" "liste en portée utilisateur"
+  assert_contains "$(cat "$PACKFIND_FLATPAK_LOG")" "remote-ls --user --app" "remote-ls en portée utilisateur"
+
+  # Exécution réelle : pas de sudo, la commande passe par flatpak.
+  : >"$PACKFIND_FLATPAK_LOG"
+  out=$(stdout_of "$packfind" --flatpak --select org.gimp.GIMP)
+  assert_contains "$out" "faux flatpak install --system -y flathub org.gimp.GIMP" "installation Flatpak exécutée"
+  assert_contains "$(cat "$PACKFIND_FLATPAK_LOG")" "install --system -y flathub org.gimp.GIMP" "flatpak install appelé"
+  [[ ! -s "$PACKFIND_SUDO_LOG" ]] || fail "flatpak ne doit pas passer par sudo"
+  [[ ! -s "$PACKFIND_YAY_LOG" ]] || fail "flatpak n'appelle pas yay"
+
+  # Retrait.
+  out=$(stdout_of "$packfind" --remove --flatpak --list)
+  [[ "$out" == $'org.mozilla.firefox\tFirefox\ncom.spotify.Client\tSpotify' || "$out" == $'com.spotify.Client\tSpotify\norg.mozilla.firefox\tFirefox' ]] || fail "liste de retrait Flatpak : $out"
+  out=$(NO_COLOR=1 stdout_of "$packfind" --flatpak --remove --list --rows)
+  assert_contains "$(printf '%s\n' "$out" | sed -n '1p')" "Application:" "retrait : en-tête Application"
+  assert_not_contains "$(printf '%s\n' "$out" | sed -n '1p')" "État:" "retrait : pas de colonne État"
+  out=$(stdout_of "$packfind" --remove --flatpak --dry-run --select org.mozilla.firefox)
+  [[ "$out" == "flatpak uninstall -y org.mozilla.firefox" ]] || fail "dry-run retrait flatpak : $out"
+  out=$(stdout_of "$packfind" --flatpak --remove --review --dry-run --select org.mozilla.firefox)
+  [[ "$out" == "flatpak uninstall org.mozilla.firefox" ]] || fail "dry-run retrait flatpak --review : $out"
+  out=$(PACKFIND_FP_REMOTES="" stdout_of "$packfind" --remove --flatpak --dry-run --select org.mozilla.firefox)
+  [[ "$out" == "flatpak uninstall -y org.mozilla.firefox" ]] || fail "le retrait n'exige pas Flathub : $out"
+
+  # Fiche : remote-info, avec repli sur le cache.
+  : >"$PACKFIND_FLATPAK_LOG"
+  out=$(FZF_PREVIEW_COLUMNS=60 NO_COLOR=1 stdout_of "$packfind" --flatpak --preview org.mozilla.firefox)
+  assert_contains "$out" "Nom         : Firefox" "fiche Flatpak : nom"
+  assert_contains "$out" "Identifiant : org.mozilla.firefox" "fiche Flatpak : identifiant"
+  assert_contains "$out" "Version     : 133.0" "fiche Flatpak : version"
+  assert_contains "$out" "Description : Fast, Private & Safe Web Browser" "fiche Flatpak : description"
+  assert_contains "$out" "Licence     : MPL-2.0" "fiche Flatpak : licence"
+  assert_contains "$out" "Source      : flathub" "fiche Flatpak : source"
+  assert_contains "$out" "Installé    : oui (133.0)" "fiche Flatpak : installé"
+  assert_not_contains "$out" "Commit" "fiche Flatpak : pas de bruit technique"
+  assert_not_contains "$out" "Remarque" "fiche Flatpak : pas de repli quand tout va bien"
+  assert_contains "$(cat "$PACKFIND_FLATPAK_LOG")" "remote-info --system flathub org.mozilla.firefox" "fiche via remote-info flathub"
+  out=$(NO_COLOR=1 stdout_of "$packfind" --flatpak --preview org.gimp.GIMP)
+  assert_contains "$out" "Installé    : non" "fiche Flatpak : non installé"
+  out=$(PACKFIND_PREVIEW_FULL=1 stdout_of "$packfind" --flatpak --preview org.gimp.GIMP)
+  assert_contains "$out" "Ref: app/org.gimp.GIMP/x86_64/stable" "PACKFIND_PREVIEW_FULL : sortie brute"
+  out=$(NO_COLOR=1 stdout_of "$packfind" --remove --flatpak --preview org.mozilla.firefox)
+  assert_contains "$(cat "$PACKFIND_FLATPAK_LOG")" "info org.mozilla.firefox" "fiche de retrait via flatpak info"
+  out=$(FZF_PREVIEW_COLUMNS=40 NO_COLOR=1 stdout_of "$packfind" --flatpak --preview org.gimp.GIMP)
+  assert_not_contains "$(printf '%s\n' "$out" | awk 'length($0) > 40 { print }')" "Description" "les lignes de la fiche respectent la largeur"
+
+  out=$(PACKFIND_FP_INFO_FAIL=1 NO_COLOR=1 stdout_of "$packfind" --flatpak --preview org.gimp.GIMP)
+  assert_contains "$out" "Nom         : GNU Image Manipulation Program" "repli : nom tiré du cache"
+  assert_contains "$out" "Version     : 2.10.38" "repli : version tirée du cache"
+  assert_contains "$out" "Create images and edit photographs" "repli : description tirée du cache"
+  assert_contains "$out" "détails indisponibles" "repli : remarque affichée"
+  start=$SECONDS
+  out=$(PACKFIND_FP_INFO_SLEEP=5 PACKFIND_FLATPAK_TIMEOUT=1 NO_COLOR=1 stdout_of "$packfind" --flatpak --preview org.gimp.GIMP)
+  elapsed=$((SECONDS - start))
+  assert_contains "$out" "détails indisponibles" "délai dépassé : repli sur le cache"
+  ((elapsed < 4)) || fail "la fiche Flatpak doit respecter le délai (${elapsed} s)"
+
+  # PKGBUILD : sans objet pour Flatpak.
+  out=$(NO_COLOR=1 aur "$packfind" --flatpak --pkgbuild org.gimp.GIMP 2>&1)
+  assert_contains "$out" "Pas de PKGBUILD pour une application Flatpak" "PKGBUILD : message Flatpak"
+  assert_contains "$out" "Identifiant : org.gimp.GIMP" "PKGBUILD : la fiche suit"
+
+  # Échec de remote-ls : message clair, pas de cache vide.
+  rm -f -- "$XDG_CACHE_HOME/packfind/list-flatpak.txt"
+  PACKFIND_FP_LIST_FAIL=1 expect_fail "Échec de flatpak remote-ls" "$packfind" --flatpak --list
+  [[ ! -s "$XDG_CACHE_HOME/packfind/list-flatpak.txt" ]] || fail "un échec ne doit pas écrire de cache"
+
+  # Conflits d'options.
+  expect_fail "incompatibles" "$packfind" --flatpak --pacman --list
+  expect_fail "incompatibles" "$packfind" --pacman --flatpak --list
+  expect_fail "incompatibles" "$packfind" --aur --flatpak --list
+  expect_fail "incompatibles" "$packfind" --flatpak --aur --list
+  expect_fail "incompatibles" "$packfind" --flatpak --all --list
+  expect_fail "incompatibles" "$packfind" --all --flatpak --list
+
+  # Aide.
+  out=$("$packfind" --help)
+  assert_contains "$out" "--flatpak" "l'aide décrit --flatpak"
+  assert_contains "$out" "Applications (Flatpak)" "l'aide décrit le menu à trois choix"
+  assert_contains "$out" "PACKFIND_FLATPAK_TIMEOUT" "l'aide décrit le délai Flatpak"
+
+  # Sélecteur fzf : invite, aperçu, pas de PKGBUILD.
+  : >"$PACKFIND_FZF_LOG"
+  PACKFIND_PICK=$'org.gimp.GIMP\tGNU Image Manipulation Program'
+  export PACKFIND_PICK
+  out=$(stdout_of "$packfind" --flatpak --dry-run)
+  [[ "$out" == "flatpak install --system -y flathub org.gimp.GIMP" ]] || fail "sélecteur --flatpak : $out"
+  args=$(cat "$PACKFIND_FZF_LOG")
+  assert_contains "$args" 'flatpak\ \>' "invite flatpak"
+  assert_contains "$args" "--flatpak" "l'aperçu Flatpak passe --flatpak"
+  assert_contains "$args" "border:blue" "Flatpak : bordures en bleu ANSI"
+  assert_not_contains "$args" "alt-b:change-preview\\(" "pas de PKGBUILD en mode Flatpak"
+  : >"$PACKFIND_FZF_LOG"
+  PACKFIND_PICK=$'org.mozilla.firefox\tFirefox'
+  out=$(stdout_of "$packfind" --remove --flatpak --dry-run)
+  [[ "$out" == "flatpak uninstall -y org.mozilla.firefox" ]] || fail "sélecteur --remove --flatpak : $out"
+  args=$(cat "$PACKFIND_FZF_LOG")
+  assert_contains "$args" 'retirer\ \>' "invite de retrait Flatpak"
+  assert_contains "$args" "border:red" "retrait Flatpak : bordures en rouge ANSI"
+  unset PACKFIND_PICK
+
+  # Flatpak ou Flathub absent : message en français, pas de plantage.
+  err=$(PACKFIND_FP_REMOTES="" aur "$packfind" --flatpak --list 2>&1 >/dev/null) && fail "Flathub absent : doit échouer"
+  assert_contains "$err" "Flathub n'est pas configuré" "Flathub absent : message"
+  assert_contains "$err" "sudo pacman -S flatpak" "Flathub absent : commande d'installation"
+  assert_contains "$err" "flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo" "Flathub absent : commande remote-add"
+  err=$(PACKFIND_FP_REMOTES="" aur "$packfind" --flatpak --dry-run --select org.gimp.GIMP 2>&1 >/dev/null) && fail "Flathub absent : l'installation doit échouer"
+  assert_contains "$err" "Flathub n'est pas configuré" "Flathub absent : message à l'installation"
+  rm -f -- "$sandbox/bin/flatpak"
+  for rc in "--flatpak --list" "--flatpak --dry-run --select org.gimp.GIMP" "--remove --flatpak --list" "--flatpak --preview org.gimp.GIMP"; do
+    # shellcheck disable=SC2086
+    err=$(aur "$packfind" $rc 2>&1 >/dev/null) && fail "flatpak absent : $rc doit échouer"
+    assert_contains "$err" "Flatpak est introuvable" "flatpak absent ($rc) : message"
+    assert_contains "$err" "sudo pacman -S flatpak" "flatpak absent ($rc) : commande d'installation"
+    assert_contains "$err" "flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo" "flatpak absent ($rc) : commande remote-add"
+  done
+  # pacman et AUR restent utilisables sans flatpak.
+  out=$(stdout_of "$packfind" --pacman --list)
+  assert_contains "$out" "extra/bash" "--pacman fonctionne sans flatpak"
+}
+
 test_help_and_version
 test_missing_helper
 test_missing_fzf_and_pacman
@@ -1239,6 +1532,7 @@ test_banner_skipped_without_tty
 test_banner_spinner_pty
 test_spinner_ctrl_c_pty
 test_pacman_and_aur_flags
+test_flatpak
 test_source_menu_pty
 test_rows_alignment
 test_preview_fold
