@@ -56,15 +56,15 @@ Dans le dossier personnel :
 ./install.sh
 ```
 
-Le script est copié dans `~/.local/bin`, et le raccourci du lanceur (`packfind.desktop`) dans `~/.local/share/applications`. Si `~/.local/bin` n’est pas dans le `PATH`, ajoutez dans `~/.bashrc` :
+Le script est copié dans `~/.local/bin`, le raccourci du lanceur (`packfind.desktop`) dans `~/.local/share/applications`, et l’icône (`packfind.svg`, le colis isométrique) dans `~/.local/share/icons/hicolor/scalable/apps`. Si `~/.local/bin` n’est pas dans le `PATH`, ajoutez dans `~/.bashrc` :
 
 ```bash
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-L’entrée `packfind` apparaît alors dans le lanceur d’applications (Walker sur Omarchy, ou celui de GNOME et KDE). Le fichier `.desktop` pointe vers le binaire installé (`~/.local/bin/packfind --from-launcher`). `update-desktop-database` est appelé s’il est disponible.
+L’entrée `packfind` apparaît alors dans le lanceur d’applications (Walker sur Omarchy, ou celui de GNOME et KDE). Le fichier `.desktop` pointe vers le binaire installé (`~/.local/bin/packfind --from-launcher`) et, en installation utilisateur, vers le chemin absolu de l’icône, pour que Walker la trouve sans passer par le thème. `update-desktop-database` et `gtk-update-icon-cache` sont appelés s’ils sont disponibles.
 
-En root, sans `PREFIX`, l’installation va dans `/usr/local` (`/usr/local/bin` et `/usr/local/share/applications`).
+En root, sans `PREFIX`, l’installation va dans `/usr/local` (`/usr/local/bin`, `/usr/local/share/applications` et `/usr/local/share/icons/hicolor/scalable/apps`).
 
 Avec make, éventuellement ailleurs :
 
@@ -73,7 +73,7 @@ make install
 make install PREFIX=/usr/local
 ```
 
-Le raccourci est installé dans `$(PREFIX)/share/applications`. `make uninstall` retire le binaire et le raccourci.
+Le raccourci est installé dans `$(PREFIX)/share/applications`, l’icône dans `$(PREFIX)/share/icons/hicolor/scalable/apps`. `make uninstall` retire le binaire, le raccourci et l’icône.
 
 Comme paquet local, avec `base-devel` :
 
@@ -81,7 +81,7 @@ Comme paquet local, avec `base-devel` :
 makepkg -si
 ```
 
-Pacman installe alors `/usr/bin/packfind` et `/usr/share/applications/packfind.desktop`. `makepkg -si` construit le paquet sur la machine ; ce n’est pas un paquet publié sur l’AUR.
+Pacman installe alors `/usr/bin/packfind`, `/usr/share/applications/packfind.desktop` et `/usr/share/icons/hicolor/scalable/apps/packfind.svg`. `makepkg -si` construit le paquet sur la machine ; ce n’est pas un paquet publié sur l’AUR.
 
 Depuis le lanceur, packfind ouvre un terminal s’il n’en a pas déjà un (`xdg-terminal-exec` s’il est là, sinon `$TERMINAL`, sinon alacritty, ghostty, kitty, foot, gnome-terminal, konsole…). Après une installation ou un retrait, le sélecteur se rafraîchit et reste ouvert (Échap ferme la fenêtre). En cas d’erreur, le message reste affiché jusqu’à Entrée (`--from-launcher` ou `PACKFIND_LAUNCHER=1`).
 

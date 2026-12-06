@@ -818,7 +818,7 @@ test_remove_list() {
 }
 
 test_install_script() {
-  local prefix out desktop
+  local prefix out desktop icon
   prefix=$(mktemp -d)
   out=$(PREFIX="$prefix" "${root}/install.sh")
   [[ -x "$prefix/bin/packfind" ]] || fail "install.sh ne rend pas le script exécutable"
@@ -832,15 +832,24 @@ test_install_script() {
     fail "install.sh doit écrire Exec avec le chemin absolu du binaire"
   }
   grep -q '^Terminal=false$' "$desktop" || fail "le raccourci ne doit pas compter sur Terminal=true"
+  icon=$prefix/share/icons/hicolor/scalable/apps/packfind.svg
+  [[ -f "$icon" ]] || fail "install.sh doit poser packfind.svg dans hicolor"
+  cmp -s "${root}/packfind.svg" "$icon" || fail "l'icône installée doit être identique à packfind.svg"
+  grep -q "^Icon=${icon}$" "$desktop" || {
+    printf 'desktop :\n' >&2
+    cat "$desktop" >&2
+    fail "install.sh doit écrire Icon avec le chemin absolu du SVG (Walker)"
+  }
   if command -v desktop-file-validate >/dev/null 2>&1; then
     desktop-file-validate "$desktop" || fail "desktop-file-validate a rejeté le raccourci installé par install.sh"
     desktop-file-validate "${root}/packfind.desktop" || fail "desktop-file-validate a rejeté packfind.desktop du dépôt"
   fi
+  grep -q '^Icon=packfind$' "${root}/packfind.desktop" || fail "le .desktop du dépôt doit garder Icon=packfind"
   rm -rf -- "$prefix"
 }
 
 test_make_install() {
-  local dest desktop
+  local dest desktop icon
   if ! command -v make >/dev/null 2>&1; then
     printf 'make absent, test de make install ignoré\n'
     return 0
@@ -855,12 +864,21 @@ test_make_install() {
     cat "$desktop" >&2
     fail "make install : Exec doit être /usr/bin/packfind, sans DESTDIR"
   }
+  icon=$dest/usr/share/icons/hicolor/scalable/apps/packfind.svg
+  [[ -f "$icon" ]] || fail "make install doit poser packfind.svg dans DESTDIR"
+  cmp -s "${root}/packfind.svg" "$icon" || fail "make install : l'icône doit être identique à packfind.svg"
+  grep -q '^Icon=/usr/share/icons/hicolor/scalable/apps/packfind.svg$' "$desktop" || {
+    printf 'desktop :\n' >&2
+    cat "$desktop" >&2
+    fail "make install : Icon doit être le chemin absolu, sans DESTDIR"
+  }
   if command -v desktop-file-validate >/dev/null 2>&1; then
     desktop-file-validate "$desktop" || fail "desktop-file-validate a rejeté le raccourci de make install"
   fi
   make -C "$root" uninstall DESTDIR="$dest" PREFIX=/usr
   [[ ! -e "$dest/usr/bin/packfind" ]] || fail "make uninstall doit retirer le binaire"
   [[ ! -e "$desktop" ]] || fail "make uninstall doit retirer packfind.desktop"
+  [[ ! -e "$icon" ]] || fail "make uninstall doit retirer packfind.svg"
   rm -rf -- "$dest"
 }
 
