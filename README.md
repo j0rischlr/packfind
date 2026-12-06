@@ -56,11 +56,15 @@ Dans le dossier personnel :
 ./install.sh
 ```
 
-Le script est copié dans `~/.local/bin`. Si ce répertoire n’est pas dans le `PATH`, ajoutez dans `~/.bashrc` :
+Le script est copié dans `~/.local/bin`, et le raccourci du lanceur (`packfind.desktop`) dans `~/.local/share/applications`. Si `~/.local/bin` n’est pas dans le `PATH`, ajoutez dans `~/.bashrc` :
 
 ```bash
 export PATH="$HOME/.local/bin:$PATH"
 ```
+
+L’entrée `packfind` apparaît alors dans le lanceur d’applications (Walker sur Omarchy, ou celui de GNOME et KDE). Le fichier `.desktop` pointe vers le binaire installé (`~/.local/bin/packfind --from-launcher`). `update-desktop-database` est appelé s’il est disponible.
+
+En root, sans `PREFIX`, l’installation va dans `/usr/local` (`/usr/local/bin` et `/usr/local/share/applications`).
 
 Avec make, éventuellement ailleurs :
 
@@ -69,13 +73,17 @@ make install
 make install PREFIX=/usr/local
 ```
 
+Le raccourci est installé dans `$(PREFIX)/share/applications`. `make uninstall` retire le binaire et le raccourci.
+
 Comme paquet local, avec `base-devel` :
 
 ```bash
 makepkg -si
 ```
 
-Pacman installe alors `/usr/bin/packfind`. `makepkg -si` construit le paquet sur la machine ; ce n’est pas un paquet publié sur l’AUR.
+Pacman installe alors `/usr/bin/packfind` et `/usr/share/applications/packfind.desktop`. `makepkg -si` construit le paquet sur la machine ; ce n’est pas un paquet publié sur l’AUR.
+
+Depuis le lanceur, packfind ouvre un terminal s’il n’en a pas déjà un (`xdg-terminal-exec` s’il est là, sinon `$TERMINAL`, sinon alacritty, ghostty, kitty, foot, gnome-terminal, konsole…). Après une installation ou un retrait, le sélecteur se rafraîchit et reste ouvert (Échap ferme la fenêtre). En cas d’erreur, le message reste affiché jusqu’à Entrée (`--from-launcher` ou `PACKFIND_LAUNCHER=1`).
 
 ## Utilisation
 
@@ -301,6 +309,7 @@ L’installation est en vert, le retrait en rouge. En mode officiel, l’aperçu
 | `--preview PAQUET` | imprimer la fiche |
 | `--pkgbuild PAQUET` | imprimer le PKGBUILD AUR |
 | `--no-banner` | sans bandeau ni animation au lancement |
+| `--from-launcher` | depuis un lanceur d’applications : ouvrir un terminal si besoin, rester dans le sélecteur après une action, attendre Entrée en cas d’erreur |
 | `--rows` | avec `--list` : colonnes alignées et ligne d’en-tête (format du sélecteur) |
 | `-h`, `--help` | aide |
 | `--version` | version |
@@ -314,6 +323,7 @@ L’installation est en vert, le retrait en rouge. En mode officiel, l’aperçu
 | `PACKFIND_FLATPAK_TIMEOUT` | délai en secondes de la fiche Flatpak (défaut `8`) |
 | `PACKFIND_FLATPAK_SCOPE` | `user` ou `system` : force la portée d’installation Flatpak (sinon détectée) |
 | `PACKFIND_NO_BANNER` | comme `--no-banner` s’il est non vide |
+| `PACKFIND_LAUNCHER` | comme `--from-launcher` s’il est non vide |
 | `AURFIND_NO_BANNER`, `AURFIND_CACHE_TTL`, `AURFIND_PREVIEW_FULL` | anciens noms, toujours acceptés comme alias des variables `PACKFIND_*` |
 | `PACKFIND_PREVIEW_FULL` | fiche complète (sortie brute de pacman/yay/paru) s’il est non vide |
 | `NO_COLOR` | pas de couleur (marque `installé`, bandeau, animation, thème fzf) |

@@ -70,7 +70,7 @@ setup() {
   export PACKFIND_FP_REMOVED="$sandbox/logs/fp-removed"
   export PACKFIND_FZF_PICKED="$sandbox/logs/fzf-picked"
   export PACKFIND_FZF_INPUT="$sandbox/logs/fzf-input"
-  unset AUR_HELPER PACKFIND_PICK NO_COLOR PACKFIND_CACHE_TTL PACKFIND_FAKE_HEADER PACKFIND_NO_BANNER PACKFIND_YAY_SLEEP PACKFIND_MENU_PICK PACKFIND_PTY_ANSWERS PACKFIND_FZF_KEY PACKFIND_FP_REMOTES PACKFIND_FP_INFO_FAIL PACKFIND_FP_INFO_SLEEP PACKFIND_FP_LIST_FAIL PACKFIND_FP_NOT_INSTALLED PACKFIND_FLATPAK_SCOPE PACKFIND_FLATPAK_TIMEOUT
+  unset AUR_HELPER PACKFIND_PICK NO_COLOR PACKFIND_CACHE_TTL PACKFIND_FAKE_HEADER PACKFIND_NO_BANNER PACKFIND_YAY_SLEEP PACKFIND_MENU_PICK PACKFIND_PTY_ANSWERS PACKFIND_FZF_KEY PACKFIND_FP_REMOTES PACKFIND_FP_INFO_FAIL PACKFIND_FP_INFO_SLEEP PACKFIND_FP_LIST_FAIL PACKFIND_FP_NOT_INSTALLED PACKFIND_FLATPAK_SCOPE PACKFIND_FLATPAK_TIMEOUT PACKFIND_LAUNCHER PACKFIND_ALREADY_TERMINAL TERMINAL
   : >"$PACKFIND_YAY_LOG"
   : >"$PACKFIND_PARU_LOG"
   : >"$PACKFIND_PACMAN_LOG"
@@ -579,6 +579,8 @@ test_help_and_version() {
   assert_contains "$out" "Paquets installés" "l'aide doit décrire le 4e choix du menu"
   assert_contains "$out" "AUR_HELPER" "l'aide doit décrire AUR_HELPER"
   assert_contains "$out" "PACKFIND_NO_BANNER" "l'aide doit décrire PACKFIND_NO_BANNER"
+  assert_contains "$out" "--from-launcher" "l'aide doit décrire --from-launcher"
+  assert_contains "$out" "PACKFIND_LAUNCHER" "l'aide doit décrire PACKFIND_LAUNCHER"
 }
 
 test_missing_helper() {
@@ -816,13 +818,135 @@ test_remove_list() {
 }
 
 test_install_script() {
-  local prefix out
+  local prefix out desktop
   prefix=$(mktemp -d)
   out=$(PREFIX="$prefix" "${root}/install.sh")
   [[ -x "$prefix/bin/packfind" ]] || fail "install.sh ne rend pas le script exécutable"
   grep -q 'VERSION="1.0.0"' "$prefix/bin/packfind" || fail "install.sh a copié un autre fichier"
   assert_contains "$out" "$prefix/bin/packfind" "install.sh annonce le chemin"
+  desktop=$prefix/share/applications/packfind.desktop
+  [[ -f "$desktop" ]] || fail "install.sh doit poser packfind.desktop"
+  grep -q "^Exec=${prefix}/bin/packfind --from-launcher$" "$desktop" || {
+    printf 'desktop :\n' >&2
+    cat "$desktop" >&2
+    fail "install.sh doit écrire Exec avec le chemin absolu du binaire"
+  }
+  grep -q '^Terminal=false$' "$desktop" || fail "le raccourci ne doit pas compter sur Terminal=true"
+  if command -v desktop-file-validate >/dev/null 2>&1; then
+    desktop-file-validate "$desktop" || fail "desktop-file-validate a rejeté le raccourci installé par install.sh"
+    desktop-file-validate "${root}/packfind.desktop" || fail "desktop-file-validate a rejeté packfind.desktop du dépôt"
+  fi
   rm -rf -- "$prefix"
+}
+
+test_make_install() {
+  local dest desktop
+  if ! command -v make >/dev/null 2>&1; then
+    printf 'make absent, test de make install ignoré\n'
+    return 0
+  fi
+  dest=$(mktemp -d)
+  make -C "$root" install DESTDIR="$dest" PREFIX=/usr
+  [[ -x "$dest/usr/bin/packfind" ]] || fail "make install doit poser le binaire dans DESTDIR"
+  desktop=$dest/usr/share/applications/packfind.desktop
+  [[ -f "$desktop" ]] || fail "make install doit poser packfind.desktop dans DESTDIR"
+  grep -q '^Exec=/usr/bin/packfind --from-launcher$' "$desktop" || {
+    printf 'desktop :\n' >&2
+    cat "$desktop" >&2
+    fail "make install : Exec doit être /usr/bin/packfind, sans DESTDIR"
+  }
+  if command -v desktop-file-validate >/dev/null 2>&1; then
+    desktop-file-validate "$desktop" || fail "desktop-file-validate a rejeté le raccourci de make install"
+  fi
+  make -C "$root" uninstall DESTDIR="$dest" PREFIX=/usr
+  [[ ! -e "$dest/usr/bin/packfind" ]] || fail "make uninstall doit retirer le binaire"
+  [[ ! -e "$desktop" ]] || fail "make uninstall doit retirer packfind.desktop"
+  rm -rf -- "$dest"
+}
+
+test_from_launcher() {
+  setup
+  local out err captured log
+
+  # Sans TTY ni terminal dans le PATH : le lanceur le signale.
+  expect_fail "Aucun terminal" "$packfind" --from-launcher
+  PACKFIND_LAUNCHER=1 expect_fail "Aucun terminal" "$packfind"
+
+  # Les actions non interactives ne cherchent pas de terminal.
+  out=$(stdout_of "$packfind" --from-launcher --list)
+  assert_contains "$out" "yay" "--from-launcher --list reste utilisable hors TTY"
+  out=$(stdout_of "$packfind" --from-launcher --dry-run --select yay)
+  [[ "$out" == "yay -S --noconfirm aur/yay" ]] || fail "--from-launcher --select : $out"
+
+  # xdg-terminal-exec est utilisé quand il est là (Omarchy).
+  log=$sandbox/logs/xdg-term
+  : >"$log"
+  cat >"$sandbox/bin/xdg-terminal-exec" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+printf '%s\n' "$*" >> "${PACKFIND_XDG_TERM_LOG:?}"
+while [[ "${1:-}" == -- ]]; do
+  shift
+done
+exec "$@"
+EOF
+  chmod 755 "$sandbox/bin/xdg-terminal-exec"
+  export PACKFIND_XDG_TERM_LOG=$log
+  set +e
+  err=$(aur "$packfind" --from-launcher --pacman --dry-run 2>&1)
+  set -e
+  grep -q -- '--from-launcher' "$log" || {
+    printf 'xdg-terminal-exec :\n' >&2
+    cat "$log" >&2
+    printf 'stderr :\n%s\n' "$err" >&2
+    fail "le lanceur doit appeler xdg-terminal-exec -- packfind --from-launcher"
+  }
+  grep -q -- '--pacman' "$log" || fail "xdg-terminal-exec doit transmettre les arguments"
+  rm -f -- "$sandbox/bin/xdg-terminal-exec"
+  unset PACKFIND_XDG_TERM_LOG
+
+  # Erreur dans un PTY : le message reste, Entrée ferme.
+  setup
+  rm -f -- "$sandbox/bin/fzf"
+  export PACKFIND_PTY_ANSWERS=""
+  captured=$sandbox/pty_launcher_err.out
+  pty_packfind "$captured" --from-launcher --pacman || true
+  if ! grep -q "fzf est introuvable" "$captured"; then
+    printf 'sortie PTY :\n' >&2
+    cat -v "$captured" >&2
+    fail "--from-launcher doit afficher l'erreur (fzf manquant)"
+  fi
+  if ! grep -q "Appuie sur Entrée pour fermer" "$captured"; then
+    printf 'sortie PTY :\n' >&2
+    cat -v "$captured" >&2
+    fail "après une erreur, --from-launcher doit attendre Entrée"
+  fi
+
+  # Après une action (dry-run), le sélecteur se rouvre ; pas d'attente Entrée.
+  setup
+  rm -f -- "$PACKFIND_FZF_INPUT.1" "$PACKFIND_FZF_INPUT.2"
+  PACKFIND_PICK=extra/bash
+  export PACKFIND_PICK
+  export PACKFIND_PTY_ANSWERS=""
+  captured=$sandbox/pty_launcher_stay.out
+  pty_packfind "$captured" --from-launcher --pacman --dry-run || fail "PTY --from-launcher après action a échoué"
+  if ! grep -q 'sudo pacman -S --noconfirm extra/bash' "$captured"; then
+    printf 'sortie PTY :\n' >&2
+    cat -v "$captured" >&2
+    fail "--from-launcher doit lancer (ou afficher) l'installation"
+  fi
+  [[ -r "${PACKFIND_FZF_INPUT}.1" && -r "${PACKFIND_FZF_INPUT}.2" ]] || {
+    printf 'captures fzf :\n' >&2
+    ls -l "$PACKFIND_FZF_INPUT"* >&2 || true
+    fail "--from-launcher doit revenir au sélecteur après l'action"
+  }
+  if grep -q "Appuie sur Entrée pour fermer" "$captured"; then
+    printf 'sortie PTY :\n' >&2
+    cat -v "$captured" >&2
+    fail "après une action réussie, pas d'attente Entrée (le sélecteur se rouvre, Échap ferme)"
+  fi
+
+  unset PACKFIND_PICK PACKFIND_PTY_ANSWERS PACKFIND_LAUNCHER PACKFIND_ALREADY_TERMINAL
 }
 
 test_banner_skipped_without_tty() {
@@ -1709,7 +1833,7 @@ while time.time() < deadline:
             break
         data.extend(chunk)
         text = data.decode("utf-8", "replace")
-        n = text.count("[O/n]") + text.count("[a]nnuler") + text.count("revenir au sélecteur")
+        n = text.count("[O/n]") + text.count("[a]nnuler") + text.count("revenir au sélecteur") + text.count("pour fermer")
         while sent < n:
             ans = answers[sent] if sent < len(answers) else ""
             os.write(fd, ans.encode() + b"\n")
@@ -2411,6 +2535,8 @@ test_cancel_and_execute
 test_prefer_yay_then_paru
 test_remove_list
 test_install_script
+test_make_install
+test_from_launcher
 test_banner_skipped_without_tty
 test_banner_spinner_pty
 test_spinner_ctrl_c_pty

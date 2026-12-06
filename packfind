@@ -60,6 +60,11 @@ INSTALLED_DEPS="${PACKFIND_INSTALLED_DEPS:-0}"
 USE_CHROME=0
 SPINNER_PID=""
 SPINNER_ACTIVE=0
+# 1 si lancé depuis un lanceur d'applications (--from-launcher ou PACKFIND_LAUNCHER).
+FROM_LAUNCHER=0
+if [[ -n "${PACKFIND_LAUNCHER:-}" ]]; then
+  FROM_LAUNCHER=1
+fi
 
 CACHE_TTL="${PACKFIND_CACHE_TTL:-43200}"
 # Aperçu étroit à droite ; en bas (30 %) sous 100 colonnes. Dans fzf, le seuil
@@ -90,9 +95,20 @@ cleanup() {
     rm -f -- "$f"
   done
 }
-trap cleanup EXIT
-trap 'cleanup; exit 130' INT
-trap 'cleanup; exit 143' TERM
+# En cas d'échec depuis un lanceur, laisser le temps de lire le message
+# avant que la fenêtre du terminal ne disparaisse.
+finish() {
+  local rc=$?
+  cleanup
+  if ((FROM_LAUNCHER)) && ((rc != 0)) && ((rc != 130)) && ((rc != 143)); then
+    if [[ "${ACTION:-ui}" == "ui" ]]; then
+      pause_for_close
+    fi
+  fi
+}
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 chrome_enabled() {
   [[ "$NO_BANNER" -eq 0 ]] || return 1
@@ -495,6 +511,64 @@ info() {
   printf 'packfind: %s\n' "$1" >&2
 }
 
+# Attend une touche avant de fermer le terminal du lanceur (erreur, etc.).
+pause_for_close() {
+  ((FROM_LAUNCHER)) || return 0
+  [[ -r /dev/tty && -w /dev/tty ]] || return 0
+  local reply
+  IFS= read -r -p "packfind: Appuie sur Entrée pour fermer… " reply </dev/tty || true
+}
+
+# Ouvre argv dans un terminal connu. L'appelant doit déjà avoir fait exec
+# via xdg-terminal-exec si celui-ci est disponible.
+exec_terminal() {
+  local term=$1 base=$2
+  shift 2
+  case "$base" in
+    alacritty)
+      exec "$term" --class packfind --title packfind -e "$@" ;;
+    ghostty)
+      exec "$term" --class=packfind --title=packfind -e "$@" ;;
+    kitty)
+      exec "$term" --class packfind --title packfind "$@" ;;
+    foot)
+      exec "$term" --app-id packfind --title packfind "$@" ;;
+    gnome-terminal | kgx)
+      exec "$term" --title=packfind -- "$@" ;;
+    konsole)
+      exec "$term" --title packfind -e "$@" ;;
+    wezterm)
+      exec "$term" start --class packfind -- "$@" ;;
+    xfce4-terminal)
+      exec "$term" --title=packfind --command "$(printf '%q ' "$@")" ;;
+    xterm)
+      exec "$term" -T packfind -class packfind -e "$@" ;;
+    *)
+      exec "$term" -e "$@" ;;
+  esac
+}
+
+# Walker (et d'autres lanceurs) n'honorent pas Terminal=true : on ouvre
+# nous-mêmes un terminal. Préférence : xdg-terminal-exec (Omarchy), puis
+# $TERMINAL, puis une liste courte de terminaux connus.
+launch_in_terminal() {
+  local term term_base t
+  if command -v xdg-terminal-exec >/dev/null 2>&1; then
+    exec xdg-terminal-exec -- "$@"
+  fi
+  if [[ -n "${TERMINAL:-}" ]] && command -v "$TERMINAL" >/dev/null 2>&1; then
+    term=$TERMINAL
+    term_base=$(basename -- "$term")
+    exec_terminal "$term" "$term_base" "$@"
+  fi
+  for t in alacritty ghostty kitty foot gnome-terminal kgx konsole wezterm xfce4-terminal xterm; do
+    if command -v "$t" >/dev/null 2>&1; then
+      exec_terminal "$t" "$t" "$@"
+    fi
+  done
+  die "Aucun terminal n'a été trouvé pour ouvrir packfind. Installez xdg-terminal-exec ou un terminal (alacritty, ghostty, kitty, foot, gnome-terminal, konsole…)."
+}
+
 die() {
   info "$1"
   exit 1
@@ -543,6 +617,9 @@ Options :
       --pkgbuild PAQUET
                        Afficher le PKGBUILD AUR
       --no-banner      Sans bandeau ni animation au lancement
+      --from-launcher  Depuis un lanceur d'applications : ouvre un terminal
+                       si besoin, revient au sélecteur après une action, et
+                       attend Entrée en cas d'erreur
   -h, --help           Cette aide
       --version        Afficher la version
 
@@ -573,6 +650,7 @@ Variables :
   PACKFIND_NO_BANNER    Comme --no-banner s'il est non vide
   PACKFIND_PREVIEW_FULL Fiche complète (sortie brute de pacman/yay) s'il est non vide
   PACKFIND_THEME       light ou dark : force le thème du bandeau (sinon détecté)
+  PACKFIND_LAUNCHER    Comme --from-launcher s'il est non vide
   NO_COLOR             Pas de couleur (marque « installé », bandeau, animation)
 
 Exemples :
@@ -2475,13 +2553,29 @@ run_ui() {
     fi
     if [[ "$MODE" == "remove" ]]; then
       execute_action
+      if ((FROM_LAUNCHER)); then
+        prepare_view
+        continue
+      fi
       return 0
     fi
     if [[ "$MODE" == "installed" ]]; then
-      handle_installed_selection && return 0
+      if handle_installed_selection; then
+        if ((FROM_LAUNCHER)); then
+          prepare_view
+          continue
+        fi
+        return 0
+      fi
       continue
     fi
-    handle_search_selection && return 0
+    if handle_search_selection; then
+      if ((FROM_LAUNCHER)); then
+        prepare_view
+        continue
+      fi
+      return 0
+    fi
   done
 }
 
@@ -2551,6 +2645,9 @@ parse_args() {
       --no-banner)
         NO_BANNER=1
         ;;
+      --from-launcher)
+        FROM_LAUNCHER=1
+        ;;
       -l | --list)
         ACTION="list"
         ;;
@@ -2592,7 +2689,13 @@ parse_args() {
 }
 
 main() {
+  local -a orig_args=("$@")
   parse_args "$@"
+  # Lanceur sans terminal (Walker, etc.) : rouvrir dans un terminal, une fois.
+  if ((FROM_LAUNCHER)) && [[ "$ACTION" == "ui" ]] && [[ -z "$SELECT" ]] && [[ -z "${PACKFIND_ALREADY_TERMINAL:-}" ]] && { [[ ! -t 0 ]] || [[ ! -t 1 ]]; }; then
+    export PACKFIND_ALREADY_TERMINAL=1
+    launch_in_terminal "$(readlink -f -- "$0")" "${orig_args[@]}"
+  fi
   if [[ "$ACTION" != "ui" && -n "$SELECT" ]]; then
     die "--select s'utilise pour installer ou retirer, pas avec --list, --preview ou --pkgbuild."
   fi
