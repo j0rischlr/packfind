@@ -236,11 +236,12 @@ Selon la version de fzf, l’interface s’adapte :
 | --- | --- |
 | Tab | ajouter ou retirer de la sélection |
 | Maj-Tab | retirer de la sélection |
-| Entrée | installer ou retirer |
+| Entrée | installer ; si la sélection est déjà installée : [r]éinstaller, [d]ésinstaller ou [a]nnuler |
 | Échap | annuler |
 | `?` ou alt-p | masquer ou afficher l’aperçu |
 | alt-j / alt-k | défiler l’aperçu |
 | alt-d / alt-u | demi-page dans l’aperçu |
+| ctrl-d | désinstaller la sélection déjà installée (avec confirmation) |
 | alt-b | PKGBUILD AUR (installation AUR seulement, pas pour pacman ni Flatpak) |
 | alt-B | revenir à la fiche |
 | ctrl-r | retélécharger la liste |
@@ -263,7 +264,9 @@ Mainteneur  : dcelasun
 Mise à jour : Wed 20 Nov 2024
 Dépendances : 13 (+3 optionnelles)
 ```
- L’installation est en vert, le retrait en rouge. En mode officiel, l’aperçu utilise `pacman -Si` (pas de raccourci PKGBUILD). Le retrait appelle `sudo pacman -Rns` et enlève aussi les dépendances devenues inutiles.
+ Quand un paquet (ou toute la sélection) porte déjà la marque `✓ installé`, Entrée ne relance pas l’installation tout de suite : packfind demande `[r]éinstaller`, `[d]ésinstaller` ou `[a]nnuler`. `ctrl-d` va directement au retrait. Dans les deux cas, une confirmation (`Retirer … ? [O/n]`) est exigée avant d’exécuter la commande de `--remove` (`sudo pacman -Rns` pour pacman et l’AUR, `flatpak uninstall` pour Flatpak). `--dry-run` et `--review` sont respectés. Une sélection mixte (installés et non installés) est refusée, avec un message, pour ne pas tout mélanger. Après un retrait, la liste est rafraîchie : la marque `✓ installé` disparaît, et le sélecteur reste ouvert. Sur la fiche d’un paquet déjà installé, la ligne `Raccourci : ctrl-d désinstalle` le rappelle (pas en mode `--remove`, où Entrée retire déjà).
+
+L’installation est en vert, le retrait en rouge. En mode officiel, l’aperçu utilise `pacman -Si` (pas de raccourci PKGBUILD). Le retrait appelle `sudo pacman -Rns` et enlève aussi les dépendances devenues inutiles.
 
 ## Options
 

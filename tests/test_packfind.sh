@@ -66,7 +66,11 @@ setup() {
   export PACKFIND_FLATPAK_MOCK="$sandbox/flatpak.mock"
   export PACKFIND_FLATPAK_BIN="$sandbox/bin/flatpak"
   export PACKFIND_FP_ADDED="$sandbox/logs/fp-added"
-  unset AUR_HELPER PACKFIND_PICK NO_COLOR PACKFIND_CACHE_TTL PACKFIND_FAKE_HEADER PACKFIND_NO_BANNER PACKFIND_YAY_SLEEP PACKFIND_MENU_PICK PACKFIND_PTY_ANSWERS PACKFIND_FP_REMOTES PACKFIND_FP_INFO_FAIL PACKFIND_FP_INFO_SLEEP PACKFIND_FP_LIST_FAIL PACKFIND_FP_NOT_INSTALLED PACKFIND_FLATPAK_SCOPE PACKFIND_FLATPAK_TIMEOUT
+  export PACKFIND_PACMAN_REMOVED="$sandbox/logs/pacman-removed"
+  export PACKFIND_FP_REMOVED="$sandbox/logs/fp-removed"
+  export PACKFIND_FZF_PICKED="$sandbox/logs/fzf-picked"
+  export PACKFIND_FZF_INPUT="$sandbox/logs/fzf-input"
+  unset AUR_HELPER PACKFIND_PICK NO_COLOR PACKFIND_CACHE_TTL PACKFIND_FAKE_HEADER PACKFIND_NO_BANNER PACKFIND_YAY_SLEEP PACKFIND_MENU_PICK PACKFIND_PTY_ANSWERS PACKFIND_FZF_KEY PACKFIND_FP_REMOTES PACKFIND_FP_INFO_FAIL PACKFIND_FP_INFO_SLEEP PACKFIND_FP_LIST_FAIL PACKFIND_FP_NOT_INSTALLED PACKFIND_FLATPAK_SCOPE PACKFIND_FLATPAK_TIMEOUT
   : >"$PACKFIND_YAY_LOG"
   : >"$PACKFIND_PARU_LOG"
   : >"$PACKFIND_PACMAN_LOG"
@@ -75,6 +79,9 @@ setup() {
   : >"$PACKFIND_MENU_LOG"
   : >"$PACKFIND_FLATPAK_LOG"
   : >"$PACKFIND_FP_ADDED"
+  : >"$PACKFIND_PACMAN_REMOVED"
+  : >"$PACKFIND_FP_REMOVED"
+  rm -f -- "$PACKFIND_FZF_PICKED" "$PACKFIND_FZF_PICKED".*
 
   ln -sfn /bin/bash "$sandbox/bin/bash"
   local tool path
@@ -187,18 +194,33 @@ EOF
 #!/bin/bash
 set -euo pipefail
 printf '%s\n' "$*" >> "${PACKFIND_PACMAN_LOG:?}"
+filter_pacman_removed() {
+  if [[ ! -s "${PACKFIND_PACMAN_REMOVED:-}" ]]; then
+    cat
+    return 0
+  fi
+  grep -F -x -v -f "$PACKFIND_PACMAN_REMOVED" || true
+}
+package_was_removed() {
+  local name=$1
+  [[ -s "${PACKFIND_PACMAN_REMOVED:-}" ]] && grep -F -x -q -- "$name" "$PACKFIND_PACMAN_REMOVED"
+}
 case "${1:-}" in
   -Qq)
-    printf '%s\n' yay filesystem vim
+    { printf '%s\n' yay filesystem vim
+    } | filter_pacman_removed
     ;;
   -Qqe)
-    printf '%s\n' yay vim
+    { printf '%s\n' yay vim
+    } | filter_pacman_removed
     ;;
   -Qqen)
-    printf '%s\n' vim
+    { printf '%s\n' vim
+    } | filter_pacman_removed
     ;;
   -Qqem)
-    printf '%s\n' yay
+    { printf '%s\n' yay
+    } | filter_pacman_removed
     ;;
   -Sl)
     printf '%s\n' \
@@ -241,10 +263,17 @@ INFO
       --) shift ;;
     esac
     case "${2:-}" in
-      yay) printf 'yay 12.3.5-1\n' ;;
-      vim) printf 'vim 9.1-1\n' ;;
-      bash) printf 'bash 5.2.37-1\n' ;;
-      filesystem) printf 'filesystem 2024.09.1-1\n' ;;
+      yay|vim|bash|filesystem)
+        if package_was_removed "${2}"; then
+          exit 1
+        fi
+        case "${2}" in
+          yay) printf 'yay 12.3.5-1\n' ;;
+          vim) printf 'vim 9.1-1\n' ;;
+          bash) printf 'bash 5.2.37-1\n' ;;
+          filesystem) printf 'filesystem 2024.09.1-1\n' ;;
+        esac
+        ;;
       *) exit 1 ;;
     esac
     ;;
@@ -252,6 +281,10 @@ INFO
     printf 'Nom : %s\n' "${2:-}"
     ;;
   -Rns)
+    for a in "$@"; do
+      [[ "$a" == -* ]] && continue
+      [[ -n "${PACKFIND_PACMAN_REMOVED:-}" ]] && printf '%s\n' "$a" >>"$PACKFIND_PACMAN_REMOVED"
+    done
     printf 'retrait %s\n' "$*"
     ;;
   *)
@@ -314,11 +347,44 @@ fi
   printf '%q ' "$@"
   printf '\n'
 } >> "${PACKFIND_FZF_LOG:?}"
+# Sauvegarde l'entrée (pour vérifier le rafraîchissement des marques).
+if [[ -n "${PACKFIND_FZF_INPUT:-}" ]]; then
+  cat >"$PACKFIND_FZF_INPUT"
+  if [[ -r "$PACKFIND_FZF_INPUT" && -n "${PACKFIND_FZF_INPUT}.1" ]]; then
+    if [[ -e "${PACKFIND_FZF_INPUT}.1" ]]; then
+      cp -- "$PACKFIND_FZF_INPUT" "${PACKFIND_FZF_INPUT}.2"
+    else
+      cp -- "$PACKFIND_FZF_INPUT" "${PACKFIND_FZF_INPUT}.1"
+    fi
+  fi
+else
+  cat >/dev/null
+fi
+want_expect=0
+prev=""
+for arg in "$@"; do
+  if [[ "$arg" == --expect || "$arg" == --expect=* || "$prev" == --expect ]]; then
+    want_expect=1
+  fi
+  prev=$arg
+done
 if [[ -n "${PACKFIND_PICK:-}" ]]; then
+  # $(fzf) tourne dans un sous-shell : le PPID change à chaque ouverture.
+  # On identifie le processus packfind (grand-parent) pour n'offrir le choix qu'une fois.
+  owner=$PPID
+  if [[ -r "/proc/$PPID/stat" ]]; then
+    owner=$(awk '{ print $4 }' /proc/$PPID/stat)
+  fi
+  if [[ -n "${PACKFIND_FZF_PICKED:-}" && -e "${PACKFIND_FZF_PICKED}.$owner" ]]; then
+    exit 1
+  fi
+  [[ -n "${PACKFIND_FZF_PICKED:-}" ]] && : >"${PACKFIND_FZF_PICKED}.$owner"
+  if ((want_expect)); then
+    printf '%s\n' "${PACKFIND_FZF_KEY-}"
+  fi
   printf '%s\n' "$PACKFIND_PICK"
   exit 0
 fi
-cat >/dev/null
 exit 1
 EOF
 
@@ -367,15 +433,25 @@ case "$cmd" in
       'pas un id' Intrus 1 'ligne invalide'
     ;;
   list)
+    filter_fp() {
+      if [[ ! -s "${PACKFIND_FP_REMOVED:-}" ]]; then
+        cat
+        return 0
+      fi
+      awk -F '\t' -v rem="$PACKFIND_FP_REMOVED" '
+        BEGIN { while ((getline l < rem) > 0) if (l != "") skip[l] = 1; close(rem) }
+        !($1 in skip) { print }
+      '
+    }
     case "$*" in
       *application,name,version*)
-        printf '%s\t%s\t%s\n' org.mozilla.firefox Firefox 133.0 com.spotify.Client Spotify 1.2.52
+        printf '%s\t%s\t%s\n' org.mozilla.firefox Firefox 133.0 com.spotify.Client Spotify 1.2.52 | filter_fp
         ;;
       *application,version*)
-        printf '%s\t%s\n' org.mozilla.firefox 133.0 com.spotify.Client 1.2.52
+        printf '%s\t%s\n' org.mozilla.firefox 133.0 com.spotify.Client 1.2.52 | filter_fp
         ;;
       *)
-        printf '%s\n' org.mozilla.firefox com.spotify.Client
+        printf '%s\n' org.mozilla.firefox com.spotify.Client | filter_fp
         ;;
     esac
     ;;
@@ -410,7 +486,15 @@ Installation: system
         Date: 2026-12-01 10:00:00 +0000
 INFO
     ;;
-  install | uninstall)
+  install)
+    printf 'faux flatpak %s\n' "$orig"
+    ;;
+  uninstall)
+    for a in "$@"; do
+      [[ "$a" == -* ]] && continue
+      [[ "$a" == flathub ]] && continue
+      [[ -n "${PACKFIND_FP_REMOVED:-}" ]] && printf '%s\n' "$a" >>"$PACKFIND_FP_REMOVED"
+    done
     printf 'faux flatpak %s\n' "$orig"
     ;;
   remote-add)
@@ -1584,9 +1668,10 @@ while time.time() < deadline:
             break
         data.extend(chunk)
         text = data.decode("utf-8", "replace")
-        n = text.count("[O/n]")
-        while sent < n and sent < len(answers):
-            os.write(fd, answers[sent].encode() + b"\n")
+        n = text.count("[O/n]") + text.count("[a]nnuler") + text.count("revenir au sélecteur")
+        while sent < n:
+            ans = answers[sent] if sent < len(answers) else ""
+            os.write(fd, ans.encode() + b"\n")
             sent += 1
     else:
         try:
@@ -1841,6 +1926,271 @@ test_flatpak_setup() {
   unset PACKFIND_PTY_ANSWERS
 }
 
+test_uninstall_from_search() {
+  setup
+  local out err args captured rc n
+
+  # Aperçu : le raccourci n'apparaît que pour un paquet déjà installé.
+  out=$(NO_COLOR=1 stdout_of "$packfind" --aur --preview yay)
+  assert_contains "$out" "Installé    : oui (12.3.5-1)" "aperçu yay : installé"
+  assert_contains "$out" "Raccourci   : ctrl-d désinstalle" "aperçu yay : raccourci de retrait"
+  out=$(NO_COLOR=1 stdout_of "$packfind" --aur --preview alpha)
+  assert_contains "$out" "Installé    : non" "aperçu alpha : non installé"
+  assert_not_contains "$out" "ctrl-d désinstalle" "aperçu alpha : pas de raccourci de retrait"
+  out=$(NO_COLOR=1 stdout_of "$packfind" --pacman --preview extra/bash)
+  assert_contains "$out" "Installé    : oui (5.2.37-1)" "aperçu bash : installé"
+  assert_contains "$out" "Raccourci   : ctrl-d désinstalle" "aperçu bash : raccourci"
+  out=$(NO_COLOR=1 stdout_of "$packfind" --remove --preview vim)
+  assert_contains "$out" "Installé    : oui" "aperçu --remove : installé"
+  assert_not_contains "$out" "ctrl-d désinstalle" "aperçu --remove : pas de raccourci ctrl-d"
+  out=$(NO_COLOR=1 stdout_of "$packfind" --flatpak --preview org.mozilla.firefox)
+  assert_contains "$out" "Raccourci   : ctrl-d désinstalle" "aperçu Flatpak installé : raccourci"
+  out=$(NO_COLOR=1 stdout_of "$packfind" --flatpak --preview org.gimp.GIMP)
+  assert_not_contains "$out" "ctrl-d désinstalle" "aperçu Flatpak non installé : pas de raccourci"
+
+  # Aide.
+  out=$("$packfind" --help)
+  assert_contains "$out" "ctrl-d" "l'aide décrit ctrl-d"
+  assert_contains "$out" "[d]ésinstaller" "l'aide décrit le choix Entrée"
+
+  # Sélecteur : --expect et libellé, pas en mode --remove.
+  : >"$PACKFIND_FZF_LOG"
+  PACKFIND_PICK=alpha
+  export PACKFIND_PICK
+  stdout_of "$packfind" --aur --dry-run >/dev/null
+  args=$(cat "$PACKFIND_FZF_LOG")
+  assert_contains "$args" "--expect=ctrl-d" "le sélecteur AUR attend ctrl-d"
+  assert_contains "$args" "désinstalle" "le cadre mentionne désinstalle"
+  assert_not_contains "$args" "alt-d:désinstalle" "alt-d reste le défilement de l'aperçu"
+  : >"$PACKFIND_FZF_LOG"
+  PACKFIND_PICK=extra/vim
+  stdout_of "$packfind" --remove --dry-run >/dev/null
+  args=$(cat "$PACKFIND_FZF_LOG")
+  assert_not_contains "$args" "--expect=ctrl-d" "pas de ctrl-d en mode --remove"
+  assert_not_contains "$args" "^d désinstalle" "pas de ^d désinstalle en mode --remove"
+  unset PACKFIND_PICK
+
+  # Sélection mixte, sans TTY : message, aucune commande.
+  setup
+  PACKFIND_PICK=$'yay\nalpha'
+  export PACKFIND_PICK
+  : >"$PACKFIND_YAY_LOG"
+  : >"$PACKFIND_PACMAN_LOG"
+  err=$(aur "$packfind" --aur --dry-run 2>&1 >/dev/null) || true
+  assert_contains "$err" "mélange des paquets installés" "sélection mixte : message"
+  n=$(grep -c -- '-S --noconfirm' "$PACKFIND_YAY_LOG" || true)
+  [[ "$n" == 0 ]] || fail "sélection mixte : pas d'installation, obtenu $n"
+  n=$(grep -c -- '-Rns' "$PACKFIND_PACMAN_LOG" || true)
+  [[ "$n" == 0 ]] || fail "sélection mixte : pas de retrait, obtenu $n"
+  unset PACKFIND_PICK
+
+  if ! command -v python3 >/dev/null 2>&1; then
+    printf 'python3 absent, tests PTY de désinstallation ignorés\n'
+    return 0
+  fi
+
+  captured=$sandbox/pty_offer.out
+
+  # Entrée sur un paquet installé, [a]nnuler : pas de commande, retour au sélecteur.
+  setup
+  captured=$sandbox/pty_offer.out
+  PACKFIND_PICK=yay
+  export PACKFIND_PICK
+  PACKFIND_PTY_ANSWERS=a
+  export PACKFIND_PTY_ANSWERS
+  set +e
+  pty_packfind "$captured" --aur --dry-run
+  rc=$?
+  set -e
+  if ! grep -q '\[r\]éinstaller' "$captured"; then
+    printf 'sortie PTY :\n' >&2
+    cat -v "$captured" >&2
+    fail "Entrée sur un paquet installé : question r/d/a"
+  fi
+  assert_contains "$(cat "$captured")" "yay est déjà installé" "question : nom du paquet"
+  assert_not_contains "$(cat "$captured")" "yay -S" "annuler : pas de réinstallation"
+  assert_not_contains "$(cat "$PACKFIND_PACMAN_LOG")" "-Rns" "annuler : pas de retrait"
+  [[ "$rc" == 0 ]] || fail "annuler doit quitter proprement (code $rc)"
+
+  # Entrée, [d]ésinstaller, puis refus de confirmation.
+  setup
+  captured=$sandbox/pty_offer.out
+  PACKFIND_PICK=yay
+  export PACKFIND_PICK
+  PACKFIND_PTY_ANSWERS=d,n
+  export PACKFIND_PTY_ANSWERS
+  : >"$PACKFIND_PACMAN_LOG"
+  pty_packfind "$captured" --aur --dry-run || true
+  assert_contains "$(cat "$captured")" "Retirer yay ? [O/n]" "confirmation avant retrait"
+  assert_contains "$(cat "$captured")" "Retrait annulé" "refus de confirmation"
+  assert_not_contains "$(cat "$PACKFIND_PACMAN_LOG")" "-Rns" "refus : pas de pacman -Rns"
+  assert_not_contains "$(cat "$captured")" "sudo pacman -Rns" "refus : pas de dry-run de retrait"
+
+  # Entrée, [d]ésinstaller, confirmation, --dry-run.
+  setup
+  captured=$sandbox/pty_offer.out
+  PACKFIND_PICK=yay
+  export PACKFIND_PICK
+  PACKFIND_PTY_ANSWERS=d,o
+  export PACKFIND_PTY_ANSWERS
+  set +e
+  pty_packfind "$captured" --aur --dry-run
+  rc=$?
+  set -e
+  [[ "$rc" == 0 ]] || {
+    printf 'sortie PTY :\n' >&2
+    cat -v "$captured" >&2
+    fail "dry-run désinstallation Entrée doit réussir (code $rc)"
+  }
+  assert_contains "$(cat "$captured")" "sudo pacman -Rns --noconfirm yay" "dry-run Entrée+d : commande de --remove"
+  assert_not_contains "$(cat "$PACKFIND_PACMAN_LOG")" "-Rns" "dry-run : pacman n'est pas lancé"
+  assert_not_contains "$(cat "$captured")" "yay -S" "désinstaller : pas d'installation"
+
+  # Entrée, [r]éinstaller, --dry-run (pas de seconde confirmation).
+  setup
+  captured=$sandbox/pty_offer.out
+  PACKFIND_PICK=yay
+  export PACKFIND_PICK
+  PACKFIND_PTY_ANSWERS=r
+  export PACKFIND_PTY_ANSWERS
+  set +e
+  pty_packfind "$captured" --aur --dry-run
+  rc=$?
+  set -e
+  [[ "$rc" == 0 ]] || fail "dry-run réinstallation doit réussir (code $rc)"
+  assert_contains "$(cat "$captured")" "yay -S --noconfirm aur/yay" "Entrée+r : réinstallation"
+  assert_not_contains "$(cat "$PACKFIND_PACMAN_LOG")" "-Rns" "réinstaller : pas de retrait"
+
+  # ctrl-d, confirmation, --dry-run (pacman et --review).
+  setup
+  captured=$sandbox/pty_offer.out
+  PACKFIND_PICK=extra/vim
+  export PACKFIND_PICK PACKFIND_FZF_KEY=ctrl-d
+  PACKFIND_PTY_ANSWERS=o
+  export PACKFIND_PTY_ANSWERS
+  set +e
+  pty_packfind "$captured" --pacman --dry-run
+  rc=$?
+  set -e
+  unset PACKFIND_FZF_KEY
+  [[ "$rc" == 0 ]] || {
+    printf 'sortie PTY :\n' >&2
+    cat -v "$captured" >&2
+    fail "dry-run ctrl-d doit réussir (code $rc)"
+  }
+  assert_contains "$(cat "$captured")" "Retirer vim ? [O/n]" "ctrl-d : confirmation"
+  assert_contains "$(cat "$captured")" "sudo pacman -Rns --noconfirm vim" "ctrl-d dry-run : pacman -Rns"
+  setup
+  captured=$sandbox/pty_offer.out
+  PACKFIND_PICK=extra/vim
+  export PACKFIND_PICK PACKFIND_FZF_KEY=ctrl-d
+  PACKFIND_PTY_ANSWERS=o
+  export PACKFIND_PTY_ANSWERS
+  set +e
+  pty_packfind "$captured" --pacman --review --dry-run
+  rc=$?
+  set -e
+  unset PACKFIND_FZF_KEY
+  [[ "$rc" == 0 ]] || fail "ctrl-d --review dry-run (code $rc)"
+  assert_contains "$(cat "$captured")" "sudo pacman -Rns vim" "ctrl-d --review : pas de --noconfirm"
+
+  # ctrl-d sur un paquet non installé.
+  setup
+  captured=$sandbox/pty_offer.out
+  PACKFIND_PICK=alpha
+  export PACKFIND_PICK PACKFIND_FZF_KEY=ctrl-d
+  PACKFIND_PTY_ANSWERS=
+  export PACKFIND_PTY_ANSWERS
+  pty_packfind "$captured" --aur --dry-run || true
+  unset PACKFIND_FZF_KEY
+  assert_contains "$(cat "$captured")" "n'est installé : rien à retirer" "ctrl-d sur un non installé"
+
+  # Sélection mixte, Entrée, avec TTY.
+  setup
+  captured=$sandbox/pty_offer.out
+  PACKFIND_PICK=$'yay\nalpha'
+  export PACKFIND_PICK
+  PACKFIND_PTY_ANSWERS=
+  export PACKFIND_PTY_ANSWERS
+  : >"$PACKFIND_YAY_LOG"
+  pty_packfind "$captured" --aur --dry-run || true
+  assert_contains "$(cat "$captured")" "mélange des paquets installés" "PTY mixte : message"
+  assert_not_contains "$(cat "$captured")" "yay -S" "PTY mixte : pas d'installation"
+  assert_not_contains "$(cat "$PACKFIND_PACMAN_LOG")" "-Rns" "PTY mixte : pas de retrait"
+
+  # Flatpak : ctrl-d, dry-run, --review.
+  setup
+  captured=$sandbox/pty_offer.out
+  PACKFIND_PICK=org.mozilla.firefox
+  export PACKFIND_PICK PACKFIND_FZF_KEY=ctrl-d
+  PACKFIND_PTY_ANSWERS=o
+  export PACKFIND_PTY_ANSWERS
+  set +e
+  pty_packfind "$captured" --flatpak --dry-run
+  rc=$?
+  set -e
+  unset PACKFIND_FZF_KEY
+  [[ "$rc" == 0 ]] || {
+    printf 'sortie PTY :\n' >&2
+    cat -v "$captured" >&2
+    fail "Flatpak ctrl-d dry-run (code $rc)"
+  }
+  assert_contains "$(cat "$captured")" "Retirer Firefox ? [O/n]" "Flatpak : nom lisible"
+  assert_contains "$(cat "$captured")" "flatpak uninstall -y org.mozilla.firefox" "Flatpak dry-run : uninstall -y"
+  setup
+  captured=$sandbox/pty_offer.out
+  PACKFIND_PICK=org.mozilla.firefox
+  export PACKFIND_PICK PACKFIND_FZF_KEY=ctrl-d
+  PACKFIND_PTY_ANSWERS=o
+  export PACKFIND_PTY_ANSWERS
+  set +e
+  pty_packfind "$captured" --flatpak --review --dry-run
+  rc=$?
+  set -e
+  unset PACKFIND_FZF_KEY
+  [[ "$rc" == 0 ]] || fail "Flatpak ctrl-d --review (code $rc)"
+  assert_contains "$(cat "$captured")" "flatpak uninstall org.mozilla.firefox" "Flatpak --review : pas de -y"
+  assert_not_contains "$(cat "$captured")" "flatpak uninstall -y" "Flatpak --review : -y absent"
+
+  # Retrait réel : la marque disparaît au rafraîchissement de la liste.
+  setup
+  captured=$sandbox/pty_offer.out
+  rm -f -- "$PACKFIND_FZF_INPUT.1" "$PACKFIND_FZF_INPUT.2"
+  PACKFIND_PICK=yay
+  export PACKFIND_PICK PACKFIND_FZF_KEY=ctrl-d
+  PACKFIND_PTY_ANSWERS=o
+  export PACKFIND_PTY_ANSWERS
+  set +e
+  pty_packfind "$captured" --aur --no-banner
+  rc=$?
+  set -e
+  unset PACKFIND_FZF_KEY
+  [[ "$rc" == 0 ]] || {
+    printf 'sortie PTY :\n' >&2
+    cat -v "$captured" >&2
+    fail "retrait réel (code $rc)"
+  }
+  assert_contains "$(cat "$PACKFIND_PACMAN_LOG")" "-Rns --noconfirm yay" "retrait réel : pacman -Rns"
+  assert_contains "$(cat "$captured")" "Retrait terminé" "retrait réel : message"
+  [[ -r "${PACKFIND_FZF_INPUT}.1" && -r "${PACKFIND_FZF_INPUT}.2" ]] || {
+    printf 'entrées fzf :\n' >&2
+    ls -l "$PACKFIND_FZF_INPUT"* >&2 || true
+    fail "le sélecteur doit se rouvrir après le retrait"
+  }
+  assert_contains "$(cat "${PACKFIND_FZF_INPUT}.1")" $'yay\t' "avant retrait : yay est dans la liste"
+  if grep -a $'yay\t' "${PACKFIND_FZF_INPUT}.2" | grep -q 'installé'; then
+    printf 'seconde liste :\n' >&2
+    grep -a '^yay' "${PACKFIND_FZF_INPUT}.2" >&2 || true
+    fail "après retrait : yay ne doit plus être marqué installé"
+  fi
+  # Et un --list ultérieur non interactif confirme l'état.
+  out=$(NO_COLOR=1 stdout_of "$packfind" --aur --list)
+  line=$(printf '%s\n' "$out" | awk -F '\t' '$1 == "yay" { print }')
+  [[ "$line" == "yay" ]] || fail "après retrait, --list ne marque plus yay : $line"
+
+  unset PACKFIND_PICK PACKFIND_PTY_ANSWERS PACKFIND_FZF_KEY
+}
+
 test_help_and_version
 test_missing_helper
 test_missing_fzf_and_pacman
@@ -1859,6 +2209,7 @@ test_spinner_ctrl_c_pty
 test_pacman_and_aur_flags
 test_flatpak
 test_flatpak_setup
+test_uninstall_from_search
 test_source_menu_pty
 test_rows_alignment
 test_preview_fold

@@ -43,6 +43,9 @@ VIEW_FILE=""
 VIEW_COUNT=0
 
 TARGETS=()
+TARGETS_INSTALLED=()
+TARGETS_MISSING=()
+FZF_KEY=""
 ACTION_ARGV=()
 TEMP_FILES=()
 SUDO_KEEPALIVE_PID=""
@@ -541,11 +544,13 @@ Options :
 Raccourcis du sélecteur :
   Tab                  Ajouter ou retirer de la sélection
   Maj-Tab              Retirer de la sélection
-  Entrée               Installer ou retirer la sélection
+  Entrée               Installer la sélection. Si elle est déjà installée :
+                       [r]éinstaller, [d]ésinstaller ou [a]nnuler
   Échap                Annuler
   ?  /  alt-p          Masquer ou afficher l'aperçu (fiche condensée)
   alt-j / alt-k        Défiler l'aperçu
   alt-d / alt-u        Demi-page dans l'aperçu
+  ctrl-d               Désinstaller la sélection déjà installée (avec confirmation)
   alt-b / alt-B        PKGBUILD AUR, puis retour à la fiche (pas pour Flatpak)
   ctrl-r               Rafraîchir la liste
 
@@ -1251,9 +1256,12 @@ preview_layout() {
 }
 
 condense_info() {
-  local installed="$1"
+  local installed="$1" hint=""
   preview_layout
-  awk -v installed="$installed" -v W="$PV_WIDTH" -v color="$PV_COLOR" "$AWK_FOLD"'
+  if [[ "$MODE" != "remove" && "$installed" == oui* ]]; then
+    hint="ctrl-d désinstalle"
+  fi
+  awk -v installed="$installed" -v hint="$hint" -v W="$PV_WIDTH" -v color="$PV_COLOR" "$AWK_FOLD"'
     function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
     function none(v) { v = tolower(v); return v == "" || v == "--" || v == "none" || v == "aucun" || v == "aucune" || v == "no" || v == "non" }
     function optn(v) { if (none(v)) return 0; return index(v, ": ") > 0 ? 1 : nwords(v) }
@@ -1292,6 +1300,7 @@ condense_info() {
       show("Description", desc)
       show("URL        ", url)
       if (installed != "") show("Installé   ", installed)
+      if (hint != "") show("Raccourci  ", hint)
       if (votes != "" || pop != "") {
         s = ""
         if (votes != "") s = votes " votes"
@@ -1337,9 +1346,13 @@ flatpak_installed_label() {
 # remote-info ; sans sortie, retombe sur les données du cache.
 # Arguments : installé, identifiant, nom, version, description, commande, délai.
 condense_flatpak() {
+  local hint=""
   preview_layout
+  if [[ "$MODE" != "remove" && "$1" == oui* ]]; then
+    hint="ctrl-d désinstalle"
+  fi
   awk -v installed="$1" -v appid="$2" -v cname="$3" -v cver="$4" -v cdesc="$5" \
-    -v cmdname="$6" -v tmo="$7" -v W="$PV_WIDTH" -v color="$PV_COLOR" "$AWK_FOLD"'
+    -v cmdname="$6" -v tmo="$7" -v hint="$hint" -v W="$PV_WIDTH" -v color="$PV_COLOR" "$AWK_FOLD"'
     function trim(s) { sub(/^[ \t\r]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
     /^[^ \t]/ && / - / && !hdr && !anykey { hdr = trim($0); next }
     /^[ \t]*[A-Za-z][A-Za-z ]*[ ]?:([ \t]|$)/ {
@@ -1376,6 +1389,7 @@ condense_flatpak() {
       show("Source     ", (origin != "") ? origin : (cmdname ~ /remote-info/ ? "flathub" : ""))
       show("Exécution  ", runtime)
       show("Installé   ", installed)
+      if (hint != "") show("Raccourci  ", hint)
       if (!got) show("Remarque   ", "détails indisponibles (" cmdname " a échoué ou dépassé " tmo " s) · fiche tirée du cache")
     }
   '
@@ -1689,14 +1703,14 @@ fzf_header() {
     if [[ "$MODE" == "remove" ]]; then
       keys='Tab sélectionne · Entrée retire (flatpak uninstall) · Échap annule · ? aperçu · ctrl-r rafraîchit'
     else
-      keys='Tab sélectionne · Entrée installe (flatpak install) · Échap annule · ? aperçu · ctrl-r rafraîchit'
+      keys='Tab sélectionne · Entrée installe (flatpak install) · Échap annule · ? aperçu · ctrl-d désinstalle · ctrl-r rafraîchit'
     fi
   elif [[ "$MODE" == "remove" ]]; then
     keys='Tab sélectionne · Entrée retire (pacman -Rns) · Échap annule · ? aperçu · ctrl-r rafraîchit'
   elif [[ "$MODE" == "pacman" ]]; then
-    keys='Tab sélectionne · Entrée installe (pacman -S) · Échap annule · ? aperçu · ctrl-r rafraîchit'
+    keys='Tab sélectionne · Entrée installe (pacman -S) · Échap annule · ? aperçu · ctrl-d désinstalle · ctrl-r rafraîchit'
   else
-    keys='Tab sélectionne · Entrée installe · Échap annule · ? aperçu · alt-b PKGBUILD · ctrl-r rafraîchit'
+    keys='Tab sélectionne · Entrée installe · Échap annule · ? aperçu · alt-b PKGBUILD · ctrl-d désinstalle · ctrl-r rafraîchit'
   fi
   printf 'packfind · %s\n%s' "$(fzf_context)" "$keys"
 }
@@ -1705,7 +1719,11 @@ fzf_header() {
 fzf_list_label() {
   local title=paquets
   [[ "${SOURCE:-}" != "flatpak" ]] || title=applications
-  printf '┤¹%s├─ ↑↓ choisir ─ Tab marque ─ ↵ %s ─ ^r actualise ' "$title" "$(fzf_action_word)"
+  if [[ "$MODE" != "remove" ]]; then
+    printf '┤¹%s├─ ↑↓ ─ Tab ─ ↵ %s ─ ^d désinstalle ─ ^r ' "$title" "$(fzf_action_word)"
+  else
+    printf '┤¹%s├─ ↑↓ choisir ─ Tab marque ─ ↵ %s ─ ^r actualise ' "$title" "$(fzf_action_word)"
+  fi
 }
 
 fzf_input_label() {
@@ -1742,6 +1760,175 @@ fzf_version_num() {
   [[ "$a" =~ ^[0-9]+$ && "$b" =~ ^[0-9]+$ ]] || { printf '0\n'; return 0; }
   [[ "$c" =~ ^[0-9]+$ ]] || c=0
   printf '%s\n' $((a * 10000 + b * 100 + c))
+}
+
+# Noms séparés par des virgules, avec « et » devant le dernier.
+join_fr() {
+  local -a items=("$@")
+  local n=${#items[@]} i s=""
+  ((n == 0)) && return 0
+  if ((n == 1)); then
+    printf '%s\n' "${items[0]}"
+    return 0
+  fi
+  for ((i = 0; i < n - 2; i++)); do
+    s+="${items[i]}, "
+  done
+  printf '%s%s et %s\n' "$s" "${items[n - 2]}" "${items[n - 1]}"
+}
+
+target_display_name() {
+  local token="$1" name=""
+  if [[ "${SOURCE:-}" == "flatpak" && -r "${VIEW_FILE:-}" ]]; then
+    name=$(awk -F '\t' -v t="$token" '$1 == t { print ($2 != "" ? $2 : $1); exit }' "$VIEW_FILE")
+    if [[ -n "$name" ]]; then
+      printf '%s\n' "$name"
+      return 0
+    fi
+  fi
+  printf '%s\n' "${token##*/}"
+}
+
+target_is_installed() {
+  local token="$1"
+  [[ -r "${VIEW_FILE:-}" ]] || return 1
+  if [[ "${SOURCE:-}" == "flatpak" ]]; then
+    awk -F '\t' -v t="$token" '$1 == t && $3 != "" { found = 1 } END { exit !found }' "$VIEW_FILE"
+  else
+    awk -F '\t' -v t="$token" '$1 == t && NF > 1 && $2 != "" { found = 1 } END { exit !found }' "$VIEW_FILE"
+  fi
+}
+
+# Remplit TARGETS_INSTALLED et TARGETS_MISSING d'après la vue (marque « installé »).
+classify_targets() {
+  local token
+  TARGETS_INSTALLED=()
+  TARGETS_MISSING=()
+  for token in "${TARGETS[@]}"; do
+    if target_is_installed "$token"; then
+      TARGETS_INSTALLED+=("$token")
+    else
+      TARGETS_MISSING+=("$token")
+    fi
+  done
+}
+
+pause_for_tty() {
+  local reply
+  flatpak_can_prompt || return 0
+  if ! IFS= read -r -p "packfind: Entrée pour revenir au sélecteur… " reply </dev/tty; then
+    printf '\n' >/dev/tty
+  fi
+}
+
+# [r]éinstaller, [d]ésinstaller, [a]nnuler. Affiche le choix sur stdout (r, d ou a).
+ask_installed_action() {
+  local -a names=()
+  local token prompt reply phrase
+  for token in "${TARGETS[@]}"; do
+    names+=("$(target_display_name "$token")")
+  done
+  phrase=$(join_fr "${names[@]}")
+  if ((${#TARGETS[@]} == 1)); then
+    prompt="${phrase} est déjà installé. [r]éinstaller, [d]ésinstaller, [a]nnuler ? "
+  else
+    prompt="${#TARGETS[@]} paquets déjà installés (${phrase}). [r]éinstaller, [d]ésinstaller, [a]nnuler ? "
+  fi
+  stop_spinner
+  while true; do
+    if ! IFS= read -r -p "packfind: $prompt" reply </dev/tty; then
+      printf '\n' >/dev/tty
+      printf 'a\n'
+      return 0
+    fi
+    reply="${reply#"${reply%%[![:space:]]*}"}"
+    reply="${reply%"${reply##*[![:space:]]}"}"
+    case "$reply" in
+      r | R | réinstaller | reinstaller | réinstalle | reinstalle) printf 'r\n'; return 0 ;;
+      d | D | désinstaller | desinstaller | désinstalle | desinstalle) printf 'd\n'; return 0 ;;
+      '' | a | A | annuler | Annuler) printf 'a\n'; return 0 ;;
+    esac
+  done
+}
+
+confirm_uninstall() {
+  local -a names=()
+  local token
+  for token in "${TARGETS[@]}"; do
+    names+=("$(target_display_name "$token")")
+  done
+  ask_yes_tty "Retirer $(join_fr "${names[@]}") ? [O/n] "
+}
+
+# Retire TARGETS (commande de --remove). 0 si lancé ou affiché, 1 si annulé.
+uninstall_selected() {
+  local saved
+  if ! confirm_uninstall; then
+    info "Retrait annulé."
+    return 1
+  fi
+  saved=$MODE
+  MODE=remove
+  execute_action
+  MODE=$saved
+  return 0
+}
+
+# Sélection en mode recherche. 0 : terminé (install / dry-run). 1 : rouvrir le sélecteur.
+handle_search_selection() {
+  local choice
+  classify_targets
+  if [[ "$FZF_KEY" == "ctrl-d" ]]; then
+    if ((${#TARGETS_INSTALLED[@]} == 0)); then
+      info "Aucun des paquets sélectionnés n'est installé : rien à retirer."
+      pause_for_tty
+      return 1
+    fi
+    if ((${#TARGETS_MISSING[@]} > 0)); then
+      info "La sélection mélange des paquets installés et d'autres qui ne le sont pas. Ne marquez que les paquets à retirer."
+      pause_for_tty
+      return 1
+    fi
+    uninstall_selected || { pause_for_tty; return 1; }
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      return 0
+    fi
+    info "Retrait terminé."
+    prepare_view
+    return 1
+  fi
+  if ((${#TARGETS_INSTALLED[@]} == 0)); then
+    execute_action
+    return 0
+  fi
+  if ((${#TARGETS_MISSING[@]} > 0)); then
+    info "La sélection mélange des paquets installés et d'autres qui ne le sont pas. Installez ou désinstallez-les séparément."
+    pause_for_tty
+    return 1
+  fi
+  if ! flatpak_can_prompt; then
+    execute_action
+    return 0
+  fi
+  choice=$(ask_installed_action)
+  case "$choice" in
+    r)
+      execute_action
+      return 0
+      ;;
+    d)
+      uninstall_selected || { pause_for_tty; return 1; }
+      if [[ "$DRY_RUN" -eq 1 ]]; then
+        return 0
+      fi
+      info "Retrait terminé."
+      prepare_view
+      return 1
+      ;;
+    *)
+      return 1
+      ;;
+  esac
 }
 
 run_fzf() {
@@ -1814,6 +2001,10 @@ run_fzf() {
     --bind "ctrl-r:reload:${reload}"
     --color "$(fzf_theme "$theme")"
   )
+  # ctrl-d : désinstaller depuis le mode recherche (alt-d défile déjà l'aperçu).
+  if [[ "$MODE" != "remove" ]]; then
+    args+=(--expect=ctrl-d)
+  fi
   if ((fzfv >= FZF_BOXED_MIN)); then
     # fzf 0.58+ : chaque volet a son cadre, titre et raccourcis dans la
     # bordure, comme btop. Liste en haut, recherche et contexte au-dessus.
@@ -1886,10 +2077,23 @@ run_fzf() {
   TEMP_FILES+=("$rows_file")
   format_rows <"$VIEW_FILE" >"$rows_file"
   set +e
+  FZF_KEY=""
   selection=$(fzf "${args[@]}" <"$rows_file")
   rc=$?
   set -e
   if ((rc != 0)) || [[ -z "$selection" ]]; then
+    exit 0
+  fi
+  # --expect : première ligne = touche (vide pour Entrée), puis la sélection.
+  if [[ "$MODE" != "remove" ]]; then
+    FZF_KEY=${selection%%$'\n'*}
+    if [[ "$selection" == *$'\n'* ]]; then
+      selection=${selection#*$'\n'}
+    else
+      selection=""
+    fi
+  fi
+  if [[ -z "$selection" ]]; then
     exit 0
   fi
   parse_selection <<<"$selection"
@@ -2043,11 +2247,17 @@ run_ui() {
   if ! chrome_enabled; then
     info "${VIEW_COUNT} paquets. Ouverture du sélecteur."
   fi
-  run_fzf
-  if ((${#TARGETS[@]} == 0)); then
-    exit 0
-  fi
-  execute_action
+  while true; do
+    run_fzf
+    if ((${#TARGETS[@]} == 0)); then
+      exit 0
+    fi
+    if [[ "$MODE" == "remove" ]]; then
+      execute_action
+      return 0
+    fi
+    handle_search_selection && return 0
+  done
 }
 
 parse_args() {
