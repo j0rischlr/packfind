@@ -15,7 +15,7 @@ optdepends=(
 )
 source=('packfind' 'LICENSE')
 sha256sums=(
-  '484b6828aec6b45af7c8b5661529021757dc84b321e0d079180d851da4960c62'
+  'f8cf8ca55b1e259dd241ecd26317e177fdcc8d34ef6b7e191e4f8ccadf7f99d4'
   '0dc7840c150128060382c395d52ea3e207ccbfc65188adc49d4384f49f50192b'
 )
 

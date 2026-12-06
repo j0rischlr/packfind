@@ -72,7 +72,7 @@ Pacman installe alors `/usr/bin/packfind`. `makepkg -si` construit le paquet sur
 ## Utilisation
 
 ```bash
-packfind                  # menu : paquets officiels, AUR ou Flatpak
+packfind                  # menu : paquets officiels, AUR, Flatpak ou installés
 packfind firefox          # le menu, puis la requête déjà saisie dans fzf
 packfind --pacman         # dépôts officiels seulement (sans menu)
 packfind --pacman bash
@@ -82,6 +82,7 @@ packfind --all            # dépôts officiels et AUR (sans menu)
 packfind --all linux
 packfind --flatpak        # applications Flatpak de Flathub (sans menu)
 packfind --flatpak firefox
+packfind --installed      # tout ce qui est installé (pacman, AUR, Flatpak)
 packfind --remove         # paquets explicitement installés (pacman -Qqe)
 packfind --remove --pacman
 packfind --remove --aur
@@ -89,7 +90,7 @@ packfind --remove --flatpak
 packfind --remove vim
 ```
 
-Dans un terminal, sans `--pacman`, `--aur`, `--flatpak` ni `--all`, le lancement affiche d’abord le bandeau pixel `PACKFIND`, puis un menu fzf :
+Dans un terminal, sans `--pacman`, `--aur`, `--flatpak`, `--installed` ni `--all`, le lancement affiche d’abord le bandeau pixel `PACKFIND`, puis un menu fzf :
 
 ```
 packfind · choisir la source
@@ -98,13 +99,14 @@ packfind · choisir la source
 Paquets officiels (pacman)
 AUR (yay/paru)
 Applications (Flatpak)
+Paquets installés  — voir et désinstaller
 
 source >
 ```
 
 Échap quitte sans rien installer. Si `yay` et `paru` sont absents, la ligne AUR le signale ; la choisir affiche alors une indication d’installation. Si `flatpak` manque, la ligne Flatpak reste sélectionnable, avec la mention « flatpak absent, installation proposée » : la choisir propose d’installer Flatpak, puis d’ajouter Flathub. Une requête initiale (`packfind firefox`) reste transmise au sélecteur après le menu.
 
-Le menu est omis avec `--pacman`, `--aur`, `--flatpak`, `--all`, `--select`, `--list`, `--preview`, `--pkgbuild`, ou quand la sortie n’est pas un terminal. Dans ces cas, sans option de source, le comportement reste celui de l’AUR (comme avant).
+Le menu est omis avec `--pacman`, `--aur`, `--flatpak`, `--installed`, `--all`, `--select`, `--list`, `--preview`, `--pkgbuild`, ou quand la sortie n’est pas un terminal. Dans ces cas, sans option de source, le comportement reste celui de l’AUR (comme avant).
 
 Après le choix (ou le drapeau), une petite animation (points braille) le temps de télécharger la liste : « Chargement de la liste des paquets… ». L’animation disparaît dès que le sélecteur s’ouvre. Si le cache est encore valable, elle est omise (ou à peine perceptible). Le bandeau et l’animation vont sur la sortie d’erreur, pour laisser la sortie standard propre. Ils sont aussi désactivés quand la sortie n’est pas un terminal (tuyaux, `--list`, `--select`, les tests), avec `--no-banner`, ou si `PACKFIND_NO_BANNER` est défini. `NO_COLOR` garde le bandeau, sans couleur (voir « Habillage »).
 
@@ -132,13 +134,17 @@ packfind --pacman --select extra/bash
 packfind --remove --dry-run --select vim
 ```
 
-Par défaut, la commande reçoit `--noconfirm`, comme `omarchy-pkg-aur-install`. En mode officiel, l’installation est `sudo pacman -S`. En mode AUR, les paquets sont préfixés `aur/` pour ne pas les confondre avec un paquet des dépôts, et l’assistant (`yay` ou `paru`) s’en charge. Le retrait utilise `sudo pacman -Rns`, éventuellement limité aux paquets natifs (`--pacman`) ou étrangers (`--aur`). `--review` laisse l’assistant ou pacman demander confirmation :
+Par défaut, la commande reçoit `--noconfirm`, comme `omarchy-pkg-aur-install`. En mode officiel, l’installation est `sudo pacman -S`. En mode AUR, les paquets sont préfixés `aur/` pour ne pas les confondre avec un paquet des dépôts, et l’assistant (`yay` ou `paru`) s’en charge. Le retrait via `--remove` utilise `sudo pacman -Rns`, éventuellement limité aux paquets natifs (`--pacman`) ou étrangers (`--aur`). `--review` laisse l’assistant ou pacman demander confirmation :
 
 ```bash
 packfind --review
 ```
 
 Un `sudo` est demandé une fois, puis son horodatage est prolongé le temps d’une compilation.
+
+La quatrième ligne du menu, « Paquets installés », ouvre une vue d’ensemble (`packfind --installed`) : les paquets pacman explicitement installés (`pacman -Qe`), en distinguant dépôts officiels et AUR / étrangers (`pacman -Qm`), et les applications Flatpak si `flatpak` est présent. Les colonnes sont Paquet / Source (`pacman`, `AUR`, `Flatpak`) / Version, et le bandeau affiche le nombre. `ctrl-t` inclut aussi les dépendances (`pacman -Q` complet). Entrée ou `ctrl-d` propose le retrait, après une confirmation qui liste toute la sélection. Une sélection mixte (pacman et Flatpak) est acceptée : packfind lance `sudo pacman -Rns` puis `flatpak uninstall`, après une seule confirmation. `--dry-run` et `--review` sont respectés. Après le retrait, la liste est rafraîchie et le sélecteur reste ouvert.
+
+`--remove` reste le retrait rapide d’une seule source (liste `pacman -Qqe` ou `--remove --flatpak`, sans confirmation packfind, puis sortie). `packfind --remove --installed` (ou l’inverse) ouvre la même vue que `--installed`, pour éviter deux modes qui se chevauchent.
 
 ## Flatpak
 
@@ -241,7 +247,8 @@ Selon la version de fzf, l’interface s’adapte :
 | `?` ou alt-p | masquer ou afficher l’aperçu |
 | alt-j / alt-k | défiler l’aperçu |
 | alt-d / alt-u | demi-page dans l’aperçu |
-| ctrl-d | désinstaller la sélection déjà installée (avec confirmation) |
+| ctrl-d | désinstaller la sélection déjà installée (avec confirmation). Vue « installés » : même action qu’Entrée |
+| ctrl-t | vue « installés » : afficher ou masquer les dépendances |
 | alt-b | PKGBUILD AUR (installation AUR seulement, pas pour pacman ni Flatpak) |
 | alt-B | revenir à la fiche |
 | ctrl-r | retélécharger la liste |
@@ -276,7 +283,8 @@ L’installation est en vert, le retrait en rouge. En mode officiel, l’aperçu
 | `--pacman` | dépôts officiels seulement, via pacman, sans menu |
 | `--aur` | AUR seulement, via yay ou paru, sans menu |
 | `--flatpak` | applications Flatpak de Flathub, sans menu (avec `--remove` : applications installées) |
-| `-r`, `--remove` | retirer des paquets explicites |
+| `--installed` | tous les paquets installés (pacman, AUR, Flatpak), pour les parcourir et les retirer, sans menu |
+| `-r`, `--remove` | retirer des paquets explicites d’une seule source (avec `--installed` : même vue que `--installed`) |
 | `-R`, `--refresh` | ignorer le cache |
 | `-n`, `--dry-run` | afficher la commande, ne rien lancer |
 | `--review` | ne pas passer `--noconfirm` |

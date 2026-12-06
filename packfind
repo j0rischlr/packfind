@@ -56,6 +56,7 @@ FLATPAK_TIMEOUT="${PACKFIND_FLATPAK_TIMEOUT:-8}"
 readonly FLATHUB_REPO="https://dl.flathub.org/repo/flathub.flatpakrepo"
 # 1 si l'utilisateur a refusé l'ajout de Flathub pendant l'installation de Flatpak.
 FLATHUB_DECLINED=0
+INSTALLED_DEPS="${PACKFIND_INSTALLED_DEPS:-0}"
 USE_CHROME=0
 SPINNER_PID=""
 SPINNER_ACTIVE=0
@@ -509,12 +510,14 @@ Utilisation :
   packfind --aur [requête]
   packfind --flatpak [requête]
   packfind --all [requête]
+  packfind --installed [requête]
   packfind --remove [requête]
 
 Sans option de source, dans un terminal, un menu fzf propose :
   Paquets officiels (pacman)
   AUR (yay/paru)
   Applications (Flatpak)
+  Paquets installés  — voir et désinstaller
 
 Si Flatpak ou le dépôt Flathub manque, packfind propose de l'installer
 (dans un terminal). Sans terminal, ou en cas de refus, les commandes
@@ -525,8 +528,10 @@ Options :
       --pacman         Dépôts officiels seulement, via pacman (sans menu)
       --aur            AUR seulement, via yay ou paru (sans menu)
       --flatpak        Applications Flatpak de Flathub (sans menu, hors --all)
-  -r, --remove         Retirer des paquets explicitement installés
-                       (avec --flatpak : des applications Flatpak)
+      --installed      Tous les paquets installés (pacman, AUR et Flatpak),
+                       pour les parcourir et les retirer (sans menu)
+  -r, --remove         Retirer des paquets explicitement installés d'une seule
+                       source (pacman -Qqe, ou Flatpak avec --flatpak)
   -R, --refresh        Ignorer le cache et retélécharger la liste
   -n, --dry-run        Afficher la commande sans l'exécuter
       --review         Ne pas passer --noconfirm (relecture du PKGBUILD)
@@ -545,12 +550,14 @@ Raccourcis du sélecteur :
   Tab                  Ajouter ou retirer de la sélection
   Maj-Tab              Retirer de la sélection
   Entrée               Installer la sélection. Si elle est déjà installée :
-                       [r]éinstaller, [d]ésinstaller ou [a]nnuler
+                       [r]éinstaller, [d]ésinstaller ou [a]nnuler.
+                       Vue « installés » : retirer (avec confirmation)
   Échap                Annuler
   ?  /  alt-p          Masquer ou afficher l'aperçu (fiche condensée)
   alt-j / alt-k        Défiler l'aperçu
   alt-d / alt-u        Demi-page dans l'aperçu
   ctrl-d               Désinstaller la sélection déjà installée (avec confirmation)
+  ctrl-t               Vue « installés » : inclure ou masquer les dépendances
   alt-b / alt-B        PKGBUILD AUR, puis retour à la fiche (pas pour Flatpak)
   ctrl-r               Rafraîchir la liste
 
@@ -575,6 +582,7 @@ Exemples :
   packfind --flatpak firefox
   packfind --flatpak --remove
   packfind --all linux
+  packfind --installed
   packfind --remove
   packfind --pacman --dry-run --select bash
   packfind --dry-run --select yay-bin
@@ -1085,8 +1093,68 @@ plain_list() {
   fi
 }
 
+# Vue « paquets installés » : explicites (ou tout, si INSTALLED_DEPS=1),
+# natifs / AUR distingués, plus les applications Flatpak si flatpak est là.
+prepare_view_installed() {
+  local annotated tmp rc
+  require_pacman
+  annotated=$(mktemp)
+  TEMP_FILES+=("$annotated")
+  tmp=$(mktemp)
+  TEMP_FILES+=("$tmp")
+  set +e
+  if ((INSTALLED_DEPS)); then
+    pacman -Qn >"$tmp"
+  else
+    pacman -Qen >"$tmp"
+  fi
+  rc=$?
+  set -e
+  if ((rc > 1)); then
+    die "pacman a échoué en listant les paquets installés (code ${rc})."
+  fi
+  awk -F ' ' -v OFS='\t' 'NF >= 2 { print "pacman/" $1, $1, "pacman", $2 }' "$tmp" >"$annotated"
+  set +e
+  if ((INSTALLED_DEPS)); then
+    pacman -Qm >"$tmp"
+  else
+    pacman -Qem >"$tmp"
+  fi
+  rc=$?
+  set -e
+  if ((rc > 1)); then
+    die "pacman a échoué en listant les paquets AUR installés (code ${rc})."
+  fi
+  awk -F ' ' -v OFS='\t' 'NF >= 2 { print "aur/" $1, $1, "AUR", $2 }' "$tmp" >>"$annotated"
+  if flatpak_present; then
+    set +e
+    flatpak list --app --columns=application,name,version >"$tmp" 2>/dev/null
+    rc=$?
+    set -e
+    if ((rc <= 1)); then
+      awk -F '\t' -v OFS='\t' '
+        $1 ~ /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/ {
+          gsub(/\r/, "")
+          print "flatpak/" $1, ($2 == "" ? $1 : $2), "Flatpak", $3
+        }
+      ' "$tmp" >>"$annotated"
+    fi
+  fi
+  if [[ ! -s "$annotated" ]]; then
+    die "Aucun paquet installé."
+  fi
+  LC_ALL=C sort -t "$(printf '\t')" -f -k2,2 -k1,1 -o "$annotated" "$annotated"
+  CACHE_AGE=0
+  VIEW_FILE=$annotated
+  VIEW_COUNT=$(awk 'END { print NR + 0 }' "$VIEW_FILE")
+}
+
 prepare_view() {
   local annotated rc
+  if [[ "${SOURCE:-}" == "installed" ]]; then
+    prepare_view_installed
+    return 0
+  fi
   if [[ "${SOURCE:-}" == "flatpak" ]]; then
     prepare_view_flatpak
     return 0
@@ -1131,35 +1199,40 @@ prepare_view() {
 # reste le champ 1 ; fzf n'affiche que le champ 2, sans tabulation, donc les
 # colonnes ne bougent plus selon la longueur des noms.
 format_rows() {
-  local color=1 fp=0 bud=0
+  local color=1 fp=0 iv=0 bud=0
   [[ -z "${NO_COLOR:-}" ]] || color=0
   [[ "${SOURCE:-}" != "flatpak" ]] || fp=1
+  [[ "${SOURCE:-}" != "installed" ]] || iv=1
   # Largeur du volet liste, posée par run_fzf (et héritée par le rechargement) :
   # les colonnes Flatpak, très larges, sont raccourcies pour garder « État » visible.
   [[ "${PACKFIND_ROWS_WIDTH:-}" =~ ^[0-9]+$ ]] && bud=$PACKFIND_ROWS_WIDTH
   # Flatpak : champ 1 = identifiant, 2 = nom, 3 = « installé » ; colonnes
   # Application / Identifiant / État au lieu de Paquet / Dépôt / État.
-  awk -v color="$color" -v mode="$MODE" -v fp="$fp" -v bud="$bud" -v cap=40 '
+  awk -v color="$color" -v mode="$MODE" -v fp="$fp" -v iv="$iv" -v bud="$bud" -v cap=40 '
     BEGIN {
       FS = "\t"; haverepo = 0
-      h1 = (fp == 1) ? "Application:" : "Paquet:"; l1 = (fp == 1) ? 12 : 7
-      h2 = (fp == 1) ? "Identifiant:" : "Dépôt:"; l2 = (fp == 1) ? 12 : 6
-      wn = l1; wr = l2
+      if (iv == 1) { h1 = "Paquet:"; l1 = 7; h2 = "Source:"; l2 = 7; h3 = "Version:"; l3 = 8 }
+      else if (fp == 1) { h1 = "Application:"; l1 = 12; h2 = "Identifiant:"; l2 = 12 }
+      else { h1 = "Paquet:"; l1 = 7; h2 = "Dépôt:"; l2 = 6 }
+      wn = l1; wr = l2; wv = (iv == 1) ? l3 : 0
     }
     NF == 0 { next }
     {
       tok = $1
-      if (fp == 1) { name = ($2 == "") ? tok : $2; repo = tok }
+      if (iv == 1) { name = ($2 == "") ? tok : $2; repo = $3; ver = $4 }
+      else if (fp == 1) { name = ($2 == "") ? tok : $2; repo = tok; ver = "" }
       else {
         slash = index(tok, "/")
         if (slash > 0) { repo = substr(tok, 1, slash - 1); name = substr(tok, slash + 1) }
         else { repo = (mode == "aur") ? "aur" : ""; name = tok }
+        ver = ""
       }
       n++
-      T[n] = tok; N[n] = name; R[n] = repo
+      T[n] = tok; N[n] = name; R[n] = repo; V[n] = ver
       I[n] = (fp == 1) ? ($3 != "") : (NF > 1 && $2 != "")
       if (length(name) > wn) wn = length(name)
       if (length(repo) > wr) wr = length(repo)
+      if (length(ver) > wv) wv = length(ver)
       if (repo != "") haverepo = 1
     }
     function pad(s, w) { return sprintf("%-" w "s", s) }
@@ -1167,7 +1240,10 @@ format_rows() {
     END {
       if (wn > cap) wn = cap
       if (fp == 1 && wr > 48) wr = 48
-      showstate = (mode != "remove")
+      if (iv == 1 && wr > 10) wr = 10
+      if (iv == 1 && wv > 18) wv = 18
+      showstate = (mode != "remove" && iv != 1)
+      showver = (iv == 1)
       if (fp == 1 && bud > 0) {
         # bordures, pointeur, marque et barre : 7 colonnes ; « ✓ installé » : 10.
         avail = bud - 7 - (showstate ? 10 : 0) - 4
@@ -1179,6 +1255,7 @@ format_rows() {
       # En-tête (les largeurs visibles sont comptées à la main : « Dépôt: » = 6).
       h = h1 sp(wn - l1 + 2)
       if (haverepo) h = h h2 sp(wr - l2 + 2)
+      if (showver) h = h h3
       if (showstate) h = h "État:"
       if (color == 1) h = "\033[1;34m" h "\033[0m"
       printf "-\t%s\n", h
@@ -1190,6 +1267,11 @@ format_rows() {
           rp = R[i]
           if (length(rp) > wr) rp = substr(rp, 1, wr - 1) "…"
           line = line pad(rp, wr + 2)
+        }
+        if (showver) {
+          vv = V[i]
+          if (length(vv) > wv) vv = substr(vv, 1, wv - 1) "…"
+          line = line pad(vv, wv + 2)
         }
         if (showstate && I[i]) {
           if (color == 1) line = line "\033[32m✓ installé\033[0m"
@@ -1398,7 +1480,7 @@ condense_flatpak() {
 run_preview_flatpak() {
   local id="$1" out rc=0 row cname="" cver="" cdesc="" inst cmdname tmo
   local -a cmd=()
-  if [[ "$MODE" == "remove" ]]; then
+  if [[ "$MODE" == "remove" || "$MODE" == "installed" || "${SOURCE:-}" == "installed" ]]; then
     require_flatpak_bin
     cmd=(flatpak info "$id")
     cmdname="flatpak info"
@@ -1442,6 +1524,28 @@ run_preview() {
   local token pkg name raw rc
   token=$(strip_spec "$1")
   validate_token "$token"
+  if [[ "${SOURCE:-}" == "installed" ]]; then
+    if [[ "$token" == flatpak/* ]]; then
+      run_preview_flatpak "${token#flatpak/}"
+    else
+      require_pacman
+      name=${token##*/}
+      if [[ -n "${PACKFIND_PREVIEW_FULL:-}" ]]; then
+        pacman -Qi "$name"
+        return
+      fi
+      set +e
+      raw=$(pacman -Qi "$name")
+      rc=$?
+      set -e
+      if ((rc != 0)) || [[ -z "$raw" ]]; then
+        [[ -n "$raw" ]] && printf '%s\n' "$raw"
+        return "$rc"
+      fi
+      condense_info "$(installed_label "$name")" <<<"$raw"
+    fi
+    return
+  fi
   if [[ "${SOURCE:-}" == "flatpak" ]]; then
     run_preview_flatpak "$token"
     return
@@ -1656,7 +1760,7 @@ self_quoted() {
 
 # Libellé de l'action pour les raccourcis (Entrée …).
 fzf_action_word() {
-  if [[ "$MODE" == "remove" ]]; then
+  if [[ "$MODE" == "remove" || "$MODE" == "installed" ]]; then
     printf 'retire'
   else
     printf 'installe'
@@ -1667,6 +1771,14 @@ fzf_action_word() {
 fzf_context() {
   local age_label action_label
   age_label=$(format_age "$CACHE_AGE")
+  if [[ "$MODE" == "installed" ]]; then
+    if ((INSTALLED_DEPS)); then
+      printf 'installés · %s paquets · dépendances comprises' "$VIEW_COUNT"
+    else
+      printf 'installés · %s paquets explicites' "$VIEW_COUNT"
+    fi
+    return 0
+  fi
   if [[ "$MODE" == "remove" ]]; then
     if [[ "${SOURCE:-}" == "flatpak" ]]; then
       printf 'retrait · Flatpak · %s applications installées' "$VIEW_COUNT"
@@ -1705,6 +1817,8 @@ fzf_header() {
     else
       keys='Tab sélectionne · Entrée installe (flatpak install) · Échap annule · ? aperçu · ctrl-d désinstalle · ctrl-r rafraîchit'
     fi
+  elif [[ "$MODE" == "installed" ]]; then
+    keys='Tab sélectionne · Entrée retire · Échap annule · ? aperçu · ctrl-d désinstalle · ctrl-t dépendances · ctrl-r rafraîchit'
   elif [[ "$MODE" == "remove" ]]; then
     keys='Tab sélectionne · Entrée retire (pacman -Rns) · Échap annule · ? aperçu · ctrl-r rafraîchit'
   elif [[ "$MODE" == "pacman" ]]; then
@@ -1719,7 +1833,9 @@ fzf_header() {
 fzf_list_label() {
   local title=paquets
   [[ "${SOURCE:-}" != "flatpak" ]] || title=applications
-  if [[ "$MODE" != "remove" ]]; then
+  if [[ "$MODE" == "installed" ]]; then
+    printf '┤¹installés├─ Tab ─ ↵ retire ─ ^d ─ ^t dépendances ─ ^r '
+  elif [[ "$MODE" != "remove" ]]; then
     printf '┤¹%s├─ ↑↓ ─ Tab ─ ↵ %s ─ ^d désinstalle ─ ^r ' "$title" "$(fzf_action_word)"
   else
     printf '┤¹%s├─ ↑↓ choisir ─ Tab marque ─ ↵ %s ─ ^r actualise ' "$title" "$(fzf_action_word)"
@@ -1735,7 +1851,7 @@ fzf_header_label() {
 }
 
 fzf_preview_label() {
-  if [[ "$MODE" == "remove" || "$MODE" == "pacman" || "$MODE" == "flatpak" ]]; then
+  if [[ "$MODE" == "remove" || "$MODE" == "pacman" || "$MODE" == "flatpak" || "$MODE" == "installed" ]]; then
     printf '┤²infos├─ ? masque ─ alt-j/k défile '
   else
     printf '┤²infos├─ ? masque ─ alt-b PKGBUILD ─ alt-B fiche '
@@ -1779,7 +1895,7 @@ join_fr() {
 
 target_display_name() {
   local token="$1" name=""
-  if [[ "${SOURCE:-}" == "flatpak" && -r "${VIEW_FILE:-}" ]]; then
+  if [[ ("${SOURCE:-}" == "flatpak" || "${SOURCE:-}" == "installed") && -r "${VIEW_FILE:-}" ]]; then
     name=$(awk -F '\t' -v t="$token" '$1 == t { print ($2 != "" ? $2 : $1); exit }' "$VIEW_FILE")
     if [[ -n "$name" ]]; then
       printf '%s\n' "$name"
@@ -1860,18 +1976,98 @@ confirm_uninstall() {
   ask_yes_tty "Retirer $(join_fr "${names[@]}") ? [O/n] "
 }
 
-# Retire TARGETS (commande de --remove). 0 si lancé ou affiché, 1 si annulé.
+# Construit et lance le retrait : pacman -Rns et/ou flatpak uninstall.
+# Une sélection mixte produit deux commandes, après une seule confirmation.
+execute_uninstall() {
+  local -a pac=() fp=() cmd
+  local token
+  for token in "${TARGETS[@]}"; do
+    if [[ "$token" == flatpak/* || "${SOURCE:-}" == "flatpak" ]]; then
+      fp+=("${token#flatpak/}")
+    else
+      pac+=("${token##*/}")
+    fi
+  done
+  if ((${#pac[@]} == 0 && ${#fp[@]} == 0)); then
+    die "Aucun paquet à retirer."
+  fi
+  if ((${#fp[@]} > 0)); then
+    require_flatpak_bin
+  fi
+  if ((${#pac[@]} > 0)); then
+    require_pacman
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    if ((${#pac[@]} > 0)); then
+      if [[ "$REVIEW" -eq 1 ]]; then
+        print_cmd sudo pacman -Rns "${pac[@]}"
+      else
+        print_cmd sudo pacman -Rns --noconfirm "${pac[@]}"
+      fi
+    fi
+    if ((${#fp[@]} > 0)); then
+      if [[ "$REVIEW" -eq 1 ]]; then
+        print_cmd flatpak uninstall "${fp[@]}"
+      else
+        print_cmd flatpak uninstall -y "${fp[@]}"
+      fi
+    fi
+    return 0
+  fi
+  if ((${#pac[@]} > 0)); then
+    cmd=(sudo pacman -Rns)
+    if [[ "$REVIEW" -eq 0 ]]; then
+      cmd+=(--noconfirm)
+    fi
+    cmd+=("${pac[@]}")
+    info "Commande : $(print_cmd "${cmd[@]}")"
+    start_sudo_keepalive
+    "${cmd[@]}"
+  fi
+  if ((${#fp[@]} > 0)); then
+    cmd=(flatpak uninstall)
+    if [[ "$REVIEW" -eq 0 ]]; then
+      cmd+=(-y)
+    fi
+    cmd+=("${fp[@]}")
+    info "Commande : $(print_cmd "${cmd[@]}")"
+    "${cmd[@]}"
+  fi
+}
+
+# Retire TARGETS. 0 si lancé ou affiché, 1 si annulé.
 uninstall_selected() {
-  local saved
   if ! confirm_uninstall; then
     info "Retrait annulé."
     return 1
   fi
-  saved=$MODE
-  MODE=remove
-  execute_action
-  MODE=$saved
+  execute_uninstall
   return 0
+}
+
+# Vue « paquets installés » : Entrée et ctrl-d retirent ; ctrl-t bascule les dépendances.
+# 0 : terminé (dry-run). 1 : rouvrir le sélecteur.
+handle_installed_selection() {
+  if [[ "$FZF_KEY" == "ctrl-t" ]]; then
+    if ((INSTALLED_DEPS)); then
+      INSTALLED_DEPS=0
+    else
+      INSTALLED_DEPS=1
+    fi
+    export PACKFIND_INSTALLED_DEPS="$INSTALLED_DEPS"
+    prepare_view
+    return 1
+  fi
+  if ((${#TARGETS[@]} == 0)); then
+    return 1
+  fi
+  uninstall_selected || { pause_for_tty; return 1; }
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    return 0
+  fi
+  info "Retrait terminé."
+  prepare_view
+  return 1
 }
 
 # Sélection en mode recherche. 0 : terminé (install / dry-run). 1 : rouvrir le sélecteur.
@@ -1976,6 +2172,12 @@ run_fzf() {
     theme=normal
     preview="${self} --pacman --preview {1}"
     reload="${self} --pacman --list --rows --refresh 2>/dev/null"
+  elif [[ "$MODE" == "installed" ]]; then
+    prompt='installés > '
+    theme=remove
+    preview="${self} --installed --preview {1}"
+    reload="${self} --installed --list --rows 2>/dev/null"
+    export PACKFIND_INSTALLED_DEPS="$INSTALLED_DEPS"
   else
     prompt='AUR > '
     theme=normal
@@ -2001,8 +2203,10 @@ run_fzf() {
     --bind "ctrl-r:reload:${reload}"
     --color "$(fzf_theme "$theme")"
   )
-  # ctrl-d : désinstaller depuis le mode recherche (alt-d défile déjà l'aperçu).
-  if [[ "$MODE" != "remove" ]]; then
+  # ctrl-d : désinstaller (alt-d défile déjà l'aperçu). ctrl-t : dépendances.
+  if [[ "$MODE" == "installed" ]]; then
+    args+=("--expect=ctrl-d,ctrl-t")
+  elif [[ "$MODE" != "remove" ]]; then
     args+=(--expect=ctrl-d)
   fi
   if ((fzfv >= FZF_BOXED_MIN)); then
@@ -2048,7 +2252,7 @@ run_fzf() {
   if [[ -n "${NO_COLOR:-}" ]]; then
     args+=(--no-color)
   fi
-  if [[ "$MODE" != "remove" && "$MODE" != "pacman" && "$MODE" != "flatpak" ]]; then
+  if [[ "$MODE" != "remove" && "$MODE" != "pacman" && "$MODE" != "flatpak" && "$MODE" != "installed" ]]; then
     local pkgbuild_flags preview_flags
     pkgbuild_flags="--pkgbuild"
     preview_flags="--preview"
@@ -2092,6 +2296,13 @@ run_fzf() {
     else
       selection=""
     fi
+  fi
+  if [[ "$FZF_KEY" == "ctrl-t" ]]; then
+    TARGETS=()
+    if [[ -n "$selection" ]]; then
+      parse_selection <<<"$selection" || true
+    fi
+    return 0
   fi
   if [[ -z "$selection" ]]; then
     exit 0
@@ -2142,6 +2353,7 @@ pick_source() {
   local official_line="Paquets officiels (pacman)"
   local aur_line="AUR (yay/paru)"
   local flatpak_line="Applications (Flatpak)"
+  local installed_line="Paquets installés  — voir et désinstaller"
   local header choice rc
   if ! helper_present; then
     aur_line="AUR (yay/paru)  — yay/paru introuvable"
@@ -2155,7 +2367,7 @@ pick_source() {
   fzfv=$(fzf_version_num)
   local -a menu_args=(
     --prompt 'source > '
-    --height=~12
+    --height=~14
     --reverse
     --cycle
     --info=hidden
@@ -2191,7 +2403,7 @@ pick_source() {
   if [[ -n "${NO_COLOR:-}" ]]; then
     menu_args+=(--no-color)
   fi
-  choice=$(printf '%s\n' "$official_line" "$aur_line" "$flatpak_line" | fzf "${menu_args[@]}")
+  choice=$(printf '%s\n' "$official_line" "$aur_line" "$flatpak_line" "$installed_line" | fzf "${menu_args[@]}")
   rc=$?
   set -e
   if ((rc != 0)) || [[ -z "$choice" ]]; then
@@ -2217,6 +2429,10 @@ pick_source() {
         MODE="flatpak"
       fi
       ;;
+    "Paquets installés"*)
+      SOURCE="installed"
+      MODE="installed"
+      ;;
     *)
       die "Choix de source inconnu : ${choice}"
       ;;
@@ -2225,6 +2441,11 @@ pick_source() {
 
 run_ui() {
   if [[ -n "$SELECT" ]]; then
+    if [[ "$MODE" == "installed" ]]; then
+      load_select "$SELECT"
+      execute_uninstall
+      return 0
+    fi
     if [[ "${SOURCE:-}" == "flatpak" ]]; then
       if [[ "$MODE" == "remove" ]]; then
         require_flatpak_bin
@@ -2256,6 +2477,10 @@ run_ui() {
       execute_action
       return 0
     fi
+    if [[ "$MODE" == "installed" ]]; then
+      handle_installed_selection && return 0
+      continue
+    fi
     handle_search_selection && return 0
   done
 }
@@ -2272,13 +2497,13 @@ parse_args() {
         exit 0
         ;;
       -a | --all)
-        [[ "$MODE" == "remove" || "$SOURCE" == "pacman" || "$SOURCE" == "aur" || "$SOURCE" == "flatpak" ]] && die "--all et l'option de source sont incompatibles."
+        [[ "$MODE" == "remove" || "$MODE" == "installed" || "$SOURCE" == "pacman" || "$SOURCE" == "aur" || "$SOURCE" == "flatpak" || "$SOURCE" == "installed" ]] && die "--all et l'option de source sont incompatibles."
         MODE="all"
         SOURCE="all"
         SOURCE_EXPLICIT=1
         ;;
       --pacman)
-        [[ "$SOURCE" == "all" || "$SOURCE" == "aur" || "$SOURCE" == "flatpak" ]] && die "--pacman et l'option de source sont incompatibles."
+        [[ "$SOURCE" == "all" || "$SOURCE" == "aur" || "$SOURCE" == "flatpak" || "$SOURCE" == "installed" ]] && die "--pacman et l'option de source sont incompatibles."
         SOURCE="pacman"
         SOURCE_EXPLICIT=1
         if [[ "$MODE" != "remove" ]]; then
@@ -2286,7 +2511,7 @@ parse_args() {
         fi
         ;;
       --aur)
-        [[ "$SOURCE" == "all" || "$SOURCE" == "pacman" || "$SOURCE" == "flatpak" ]] && die "--aur et l'option de source sont incompatibles."
+        [[ "$SOURCE" == "all" || "$SOURCE" == "pacman" || "$SOURCE" == "flatpak" || "$SOURCE" == "installed" ]] && die "--aur et l'option de source sont incompatibles."
         SOURCE="aur"
         SOURCE_EXPLICIT=1
         if [[ "$MODE" != "remove" ]]; then
@@ -2294,16 +2519,25 @@ parse_args() {
         fi
         ;;
       --flatpak)
-        [[ "$SOURCE" == "all" || "$SOURCE" == "pacman" || "$SOURCE" == "aur" ]] && die "--flatpak et l'option de source sont incompatibles."
+        [[ "$SOURCE" == "all" || "$SOURCE" == "pacman" || "$SOURCE" == "aur" || "$SOURCE" == "installed" ]] && die "--flatpak et l'option de source sont incompatibles."
         SOURCE="flatpak"
         SOURCE_EXPLICIT=1
         if [[ "$MODE" != "remove" ]]; then
           MODE="flatpak"
         fi
         ;;
+      --installed)
+        [[ "$SOURCE" == "all" || "$SOURCE" == "pacman" || "$SOURCE" == "aur" || "$SOURCE" == "flatpak" ]] && die "--installed et l'option de source sont incompatibles."
+        SOURCE="installed"
+        MODE="installed"
+        SOURCE_EXPLICIT=1
+        ;;
       -r | --remove)
         [[ "$MODE" == "all" || "$SOURCE" == "all" ]] && die "--all et --remove sont incompatibles."
-        MODE="remove"
+        # --remove --installed (ou l'inverse) : même vue que --installed.
+        if [[ "$MODE" != "installed" && "$SOURCE" != "installed" ]]; then
+          MODE="remove"
+        fi
         ;;
       -R | --refresh)
         REFRESH=1

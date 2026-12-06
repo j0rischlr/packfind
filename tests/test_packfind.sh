@@ -205,6 +205,14 @@ package_was_removed() {
   local name=$1
   [[ -s "${PACKFIND_PACMAN_REMOVED:-}" ]] && grep -F -x -q -- "$name" "$PACKFIND_PACMAN_REMOVED"
 }
+filter_installed_query() {
+  local line name
+  while IFS= read -r line; do
+    name=${line%% *}
+    package_was_removed "$name" && continue
+    printf '%s\n' "$line"
+  done
+}
 case "${1:-}" in
   -Qq)
     { printf '%s\n' yay filesystem vim
@@ -221,6 +229,22 @@ case "${1:-}" in
   -Qqem)
     { printf '%s\n' yay
     } | filter_pacman_removed
+    ;;
+  -Qen)
+    { printf '%s\n' 'vim 9.1-1'
+    } | filter_installed_query
+    ;;
+  -Qem)
+    { printf '%s\n' 'yay 12.3.5-1'
+    } | filter_installed_query
+    ;;
+  -Qn)
+    { printf '%s\n' 'bash 5.2.37-1' 'filesystem 2024.09.1-1' 'vim 9.1-1'
+    } | filter_installed_query
+    ;;
+  -Qm)
+    { printf '%s\n' 'yay 12.3.5-1'
+    } | filter_installed_query
     ;;
   -Sl)
     printf '%s\n' \
@@ -278,7 +302,9 @@ INFO
     esac
     ;;
   -Qi)
-    printf 'Nom : %s\n' "${2:-}"
+    printf 'Nom                       : %s\n' "${2:-}"
+    printf 'Version                   : 9.1-1\n'
+    printf 'Description               : paquet installé de test\n'
     ;;
   -Rns)
     for a in "$@"; do
@@ -548,7 +574,9 @@ test_help_and_version() {
   assert_contains "$out" "--no-banner" "l'aide doit décrire --no-banner"
   assert_contains "$out" "--pacman" "l'aide doit décrire --pacman"
   assert_contains "$out" "--aur" "l'aide doit décrire --aur"
+  assert_contains "$out" "--installed" "l'aide doit décrire --installed"
   assert_contains "$out" "Paquets officiels (pacman)" "l'aide doit décrire le menu"
+  assert_contains "$out" "Paquets installés" "l'aide doit décrire le 4e choix du menu"
   assert_contains "$out" "AUR_HELPER" "l'aide doit décrire AUR_HELPER"
   assert_contains "$out" "PACKFIND_NO_BANNER" "l'aide doit décrire PACKFIND_NO_BANNER"
 }
@@ -581,6 +609,10 @@ test_bad_options() {
   expect_fail "incompatibles" "$packfind" --aur --pacman
   expect_fail "incompatibles" "$packfind" --all --pacman
   expect_fail "incompatibles" "$packfind" --aur --all
+  expect_fail "incompatibles" "$packfind" --installed --pacman
+  expect_fail "incompatibles" "$packfind" --pacman --installed
+  expect_fail "incompatibles" "$packfind" --installed --all
+  expect_fail "incompatibles" "$packfind" --flatpak --installed
   expect_fail "--select" "$packfind" --list --select foo
   AUR_HELPER="sort" expect_fail "ni yay ni paru" "$packfind" --list
   AUR_HELPER=absent-helper expect_fail "introuvable" "$packfind" --list
@@ -1259,7 +1291,15 @@ PY
     cat -v "$PACKFIND_MENU_LOG" >&2
     fail "le menu doit proposer Applications (Flatpak)"
   fi
-  [[ "$(wc -l <"$PACKFIND_MENU_LOG")" == 3 ]] || fail "le menu doit proposer exactement trois sources"
+  if ! grep -q 'Paquets installés' "$PACKFIND_MENU_LOG"; then
+    printf 'menu :\n' >&2
+    cat -v "$PACKFIND_MENU_LOG" >&2
+    fail "le menu doit proposer Paquets installés"
+  fi
+  if ! grep -q 'voir et désinstaller' "$PACKFIND_MENU_LOG"; then
+    fail "le menu doit mentionner « voir et désinstaller » pour les paquets installés"
+  fi
+  [[ "$(wc -l <"$PACKFIND_MENU_LOG")" == 4 ]] || fail "le menu doit proposer exactement quatre sources"
 
   # Troisième choix : Flatpak.
   export PACKFIND_MENU_PICK="Applications (Flatpak)"
@@ -1578,7 +1618,8 @@ test_flatpak() {
   # Aide.
   out=$("$packfind" --help)
   assert_contains "$out" "--flatpak" "l'aide décrit --flatpak"
-  assert_contains "$out" "Applications (Flatpak)" "l'aide décrit le menu à trois choix"
+  assert_contains "$out" "Applications (Flatpak)" "l'aide décrit le menu Flatpak"
+  assert_contains "$out" "Paquets installés" "l'aide décrit le 4e choix du menu"
   assert_contains "$out" "PACKFIND_FLATPAK_TIMEOUT" "l'aide décrit le délai Flatpak"
 
   # Sélecteur fzf : invite, aperçu, pas de PKGBUILD.
@@ -2191,6 +2232,173 @@ test_uninstall_from_search() {
   unset PACKFIND_PICK PACKFIND_PTY_ANSWERS PACKFIND_FZF_KEY
 }
 
+test_installed() {
+  setup
+  local out err args captured line
+
+  # Liste : explicites officiels, AUR, Flatpak, avec versions.
+  out=$(stdout_of "$packfind" --installed --list)
+  assert_contains "$out" $'pacman/vim\tvim\tpacman\t9.1-1' "liste installés : vim officiel"
+  assert_contains "$out" $'aur/yay\tyay\tAUR\t12.3.5-1' "liste installés : yay AUR"
+  assert_contains "$out" $'flatpak/org.mozilla.firefox\tFirefox\tFlatpak\t133.0' "liste installés : Firefox"
+  assert_contains "$out" $'flatpak/com.spotify.Client\tSpotify\tFlatpak\t1.2.52' "liste installés : Spotify"
+  assert_not_contains "$out" "filesystem" "sans dépendances : filesystem absent"
+  # --remove --list reste le format historique (noms seuls).
+  out=$(stdout_of "$packfind" --remove --list)
+  [[ "$out" == $'vim\nyay' ]] || fail "--remove --list reste vim/yay : $out"
+  # --remove --installed unifie vers --installed.
+  out=$(stdout_of "$packfind" --remove --installed --list)
+  assert_contains "$out" $'pacman/vim\tvim\tpacman\t9.1-1' "--remove --installed : même liste que --installed"
+  out=$(stdout_of "$packfind" --installed --remove --list)
+  assert_contains "$out" $'aur/yay\tyay\tAUR\t12.3.5-1' "--installed --remove : même liste"
+
+  # Colonnes façon btop.
+  out=$(NO_COLOR=1 stdout_of "$packfind" --installed --list --rows)
+  assert_contains "$out" "Paquet:" "colonne Paquet"
+  assert_contains "$out" "Source:" "colonne Source"
+  assert_contains "$out" "Version:" "colonne Version"
+  assert_contains "$out" "pacman" "source pacman dans les lignes"
+  assert_contains "$out" "AUR" "source AUR"
+  assert_contains "$out" "Flatpak" "source Flatpak"
+  assert_not_contains "$out" "État:" "pas de colonne État"
+
+  # Sans flatpak : seulement pacman et AUR.
+  rm -f -- "$sandbox/bin/flatpak"
+  out=$(stdout_of "$packfind" --installed --list)
+  assert_contains "$out" $'pacman/vim\tvim\tpacman\t9.1-1' "sans flatpak : vim reste"
+  assert_not_contains "$out" "Firefox" "sans flatpak : pas d'applications Flatpak"
+  setup
+
+  # Fiches selon la source.
+  out=$(NO_COLOR=1 stdout_of "$packfind" --installed --preview pacman/vim)
+  assert_contains "$out" "Nom" "fiche vim : Nom"
+  assert_contains "$out" "Installé    : oui" "fiche vim : installé"
+  assert_contains "$out" "ctrl-d désinstalle" "fiche vim : raccourci"
+  out=$(NO_COLOR=1 stdout_of "$packfind" --installed --preview aur/yay)
+  assert_contains "$out" "Nom" "fiche yay : Nom"
+  assert_contains "$out" "oui" "fiche yay : installé"
+  out=$(NO_COLOR=1 stdout_of "$packfind" --installed --preview flatpak/org.mozilla.firefox)
+  assert_contains "$out" "Firefox" "fiche Flatpak : nom"
+  assert_contains "$out" "133.0" "fiche Flatpak : version"
+
+  # Sélecteur : invite, thème, expect, bascule dépendances.
+  : >"$PACKFIND_FZF_LOG"
+  PACKFIND_PICK=pacman/vim
+  export PACKFIND_PICK
+  stdout_of "$packfind" --installed --dry-run >/dev/null || true
+  args=$(cat "$PACKFIND_FZF_LOG")
+  assert_contains "$args" "--prompt installés" "invite installés"
+  assert_contains "$args" "--expect=ctrl-d" "expect ctrl-d"
+  assert_contains "$args" "ctrl-t" "expect ctrl-t"
+  assert_contains "$args" "dépendances" "libellé de la bascule dépendances"
+  assert_contains "$args" "explicites" "bandeau : compteur de paquets explicites"
+  assert_contains "$args" "border:red" "thème retrait (rouge)"
+  unset PACKFIND_PICK
+
+  # --select mixte, sans confirmation (comme --remove --select).
+  out=$(stdout_of "$packfind" --installed --dry-run --select 'pacman/vim,flatpak/org.mozilla.firefox')
+  [[ "$out" == $'sudo pacman -Rns --noconfirm vim\nflatpak uninstall -y org.mozilla.firefox' ]] || fail "dry-run mixte --select : $out"
+  out=$(stdout_of "$packfind" --installed --review --dry-run --select 'aur/yay,flatpak/com.spotify.Client')
+  [[ "$out" == $'sudo pacman -Rns yay\nflatpak uninstall com.spotify.Client' ]] || fail "dry-run --review mixte : $out"
+
+  # Confirmation PTY : une liste, puis les deux commandes.
+  PACKFIND_PICK=$'pacman/vim\nflatpak/org.mozilla.firefox'
+  export PACKFIND_PICK
+  export PACKFIND_PTY_ANSWERS=o
+  captured=$sandbox/pty_installed.out
+  pty_packfind "$captured" --installed --dry-run || fail "PTY --installed --dry-run a échoué"
+  if ! grep -q 'Retirer vim et Firefox' "$captured"; then
+    printf 'sortie PTY :\n' >&2
+    cat -v "$captured" >&2
+    fail "la confirmation doit lister vim et Firefox"
+  fi
+  if ! grep -q 'sudo pacman -Rns --noconfirm vim' "$captured"; then
+    printf 'sortie PTY :\n' >&2
+    cat -v "$captured" >&2
+    fail "après confirmation, pacman -Rns vim"
+  fi
+  if ! grep -q 'flatpak uninstall -y org.mozilla.firefox' "$captured"; then
+    printf 'sortie PTY :\n' >&2
+    cat -v "$captured" >&2
+    fail "après confirmation, flatpak uninstall firefox"
+  fi
+
+  # Refus : aucune commande.
+  setup
+  PACKFIND_PICK=pacman/vim
+  export PACKFIND_PICK
+  export PACKFIND_PTY_ANSWERS=n
+  captured=$sandbox/pty_installed_no.out
+  pty_packfind "$captured" --installed --dry-run || true
+  if ! grep -q 'Retrait annulé' "$captured"; then
+    printf 'sortie PTY :\n' >&2
+    cat -v "$captured" >&2
+    fail "un non à la confirmation doit annuler le retrait"
+  fi
+  if grep -q 'pacman -Rns' "$captured"; then
+    fail "annulation : pas de commande pacman"
+  fi
+
+  # Retrait réel, rafraîchissement, on reste dans le sélecteur.
+  setup
+  rm -f -- "$PACKFIND_FZF_INPUT.1" "$PACKFIND_FZF_INPUT.2"
+  PACKFIND_PICK=$'pacman/vim\nflatpak/org.mozilla.firefox'
+  export PACKFIND_PICK
+  export PACKFIND_PTY_ANSWERS=o
+  captured=$sandbox/pty_installed_rm.out
+  pty_packfind "$captured" --installed || fail "PTY retrait réel a échoué"
+  [[ -r "${PACKFIND_FZF_INPUT}.1" && -r "${PACKFIND_FZF_INPUT}.2" ]] || {
+    printf 'captures fzf :\n' >&2
+    ls -l "$PACKFIND_FZF_INPUT"* >&2 || true
+    fail "deux ouvertures du sélecteur attendues après le retrait"
+  }
+  assert_contains "$(cat "${PACKFIND_FZF_INPUT}.1")" $'pacman/vim\t' "avant retrait : vim dans la liste"
+  assert_contains "$(cat "${PACKFIND_FZF_INPUT}.1")" $'flatpak/org.mozilla.firefox\t' "avant retrait : Firefox dans la liste"
+  if grep -a $'pacman/vim\t' "${PACKFIND_FZF_INPUT}.2"; then
+    printf 'liste après :\n' >&2
+    cat -v "${PACKFIND_FZF_INPUT}.2" >&2
+    fail "après retrait, vim ne doit plus figurer"
+  fi
+  if grep -a $'flatpak/org.mozilla.firefox\t' "${PACKFIND_FZF_INPUT}.2"; then
+    fail "après retrait, Firefox ne doit plus figurer"
+  fi
+  assert_contains "$(cat "${PACKFIND_FZF_INPUT}.2")" $'aur/yay\t' "après retrait, yay reste"
+  grep -qx vim "$PACKFIND_PACMAN_REMOVED" || fail "pacman a enregistré le retrait de vim"
+  grep -qx org.mozilla.firefox "$PACKFIND_FP_REMOVED" || fail "flatpak a enregistré le retrait de firefox"
+
+  # Menu → 4e ligne, puis dry-run.
+  setup
+  export PACKFIND_MENU_PICK="Paquets installés  — voir et désinstaller"
+  PACKFIND_PICK=aur/yay
+  export PACKFIND_PICK
+  export PACKFIND_PTY_ANSWERS=o
+  captured=$sandbox/pty_menu_installed.out
+  pty_packfind "$captured" --dry-run || fail "PTY menu Paquets installés a échoué"
+  if ! grep -q 'Paquets installés' "$PACKFIND_MENU_LOG"; then
+    fail "le menu a bien proposé Paquets installés"
+  fi
+  if ! grep -q 'sudo pacman -Rns --noconfirm yay' "$captured"; then
+    printf 'sortie PTY :\n' >&2
+    cat -v "$captured" >&2
+    fail "le 4e choix du menu doit ouvrir la vue installés et retirer yay"
+  fi
+
+  # Bascule ctrl-t : les dépendances (filesystem, bash) apparaissent.
+  setup
+  rm -f -- "$PACKFIND_FZF_INPUT.1" "$PACKFIND_FZF_INPUT.2"
+  PACKFIND_PICK=pacman/vim
+  export PACKFIND_PICK PACKFIND_FZF_KEY=ctrl-t
+  stdout_of "$packfind" --installed --dry-run >/dev/null || true
+  [[ -r "${PACKFIND_FZF_INPUT}.1" && -r "${PACKFIND_FZF_INPUT}.2" ]] || fail "ctrl-t doit rouvrir le sélecteur"
+  assert_not_contains "$(cat "${PACKFIND_FZF_INPUT}.1")" "filesystem" "avant bascule : pas de filesystem"
+  assert_contains "$(cat "${PACKFIND_FZF_INPUT}.2")" "filesystem" "après ctrl-t : filesystem (dépendance)"
+  assert_contains "$(cat "${PACKFIND_FZF_INPUT}.2")" $'pacman/bash\t' "après ctrl-t : bash"
+  args=$(cat "$PACKFIND_FZF_LOG")
+  assert_contains "$args" "comprises" "bandeau après ctrl-t : dépendances comprises"
+
+  unset PACKFIND_PICK PACKFIND_PTY_ANSWERS PACKFIND_FZF_KEY PACKFIND_MENU_PICK
+}
+
 test_help_and_version
 test_missing_helper
 test_missing_fzf_and_pacman
@@ -2210,6 +2418,7 @@ test_pacman_and_aur_flags
 test_flatpak
 test_flatpak_setup
 test_uninstall_from_search
+test_installed
 test_source_menu_pty
 test_rows_alignment
 test_preview_fold
